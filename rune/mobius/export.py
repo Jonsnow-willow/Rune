@@ -78,6 +78,10 @@ def _invariant_terms(angular):
 
 def export_data(model):
     """Build the native schema without changing model weights, device or dtype."""
+    if model.message_mode not in ("scalar", "equivariant"):
+        raise NotImplementedError(
+            f"Native GPUMD export does not support Möbius mode {model.message_mode!r}."
+        )
     if any(value.dtype not in (torch.float32, torch.float64)
            for value in model.state_dict().values()):
         raise ValueError("Native Möbius export requires float32 or float64 weights and buffers.")

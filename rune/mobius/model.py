@@ -7,7 +7,7 @@ import torch.nn as nn
 from ase.data import atomic_numbers
 
 from .descriptor import Descriptor
-from .equivariant import DirectionEncoder, EquivariantBlock
+from .equivariant import DirectionEncoder, EquivariantBlock, LocalEquivariantUpdate
 from .layers import ElementwiseLinearHead, RMSNorm, ResidualBlock
 from .message import MessageBlock
 from .zbl import ZBLRepulsion
@@ -50,7 +50,7 @@ class Mobius(nn.Module):
     Mobius uses its own invariant descriptor ``q_i``, a shared element-conditioned
     residual representation and one linear energy head per central element.
     Scalar messages contract their transient direction branch immediately.
-    Equivariant messages additionally retain angular states across layers.
+    Equivariant models use angular states in a local update or across message layers.
 
     The forward result uses the RUNE model contract:
 
@@ -103,15 +103,22 @@ class Mobius(nn.Module):
         self.activation = str(self.params.get("activation", "silu"))
         self.message_layers = int(self.params.get("message_layers", 2))
         self.message_mode = self.params.get("message_mode", "scalar")
-        if self.message_mode not in ("scalar", "equivariant"):
-            raise ValueError("message_mode must be 'scalar' or 'equivariant'.")
+        if self.message_mode not in ("scalar", "equivariant", "local_equivariant"):
+            raise ValueError(
+                "message_mode must be 'scalar', 'equivariant', or 'local_equivariant'."
+            )
+        if self.message_mode == "equivariant" and self.message_layers < 1:
+            raise ValueError("Equivariant messages require positive layers and channels.")
+        if self.message_mode == "local_equivariant" and self.message_layers != 0:
+            raise ValueError("local_equivariant message_mode requires message_layers = 0.")
+        self.uses_angular_state = self.message_mode != "scalar"
         self.equivariant_channels = int(self.params.get("equivariant_channels", 8))
         self.equivariant_l_max = self.params.get("equivariant_l_max")
         if self.equivariant_l_max is None:
             self.equivariant_l_max = int(self.params["l_max"])
-        if self.message_mode == "equivariant":
-            if self.message_layers < 1 or self.equivariant_channels < 1:
-                raise ValueError("Equivariant messages require positive layers and channels.")
+        if self.uses_angular_state:
+            if self.equivariant_channels < 1:
+                raise ValueError("equivariant_channels must be a positive integer.")
             if not 1 <= self.equivariant_l_max <= min(int(self.params["l_max"]), 8):
                 raise ValueError("equivariant_l_max must be in 1..min(l_max, 8).")
             self.params.update(
@@ -189,7 +196,7 @@ class Mobius(nn.Module):
             for _ in range(self.blocks)
         )
         # Initialize shared readout weights before variant-specific modules so
-        # the same seed gives all three variants the same common parameters.
+        # the same seed gives all variants the same common parameters.
         output_norm = RMSNorm(self.hidden_dim, eps=self.norm_eps)
         energy_heads = ElementwiseLinearHead(self.n_elements, self.hidden_dim)
 
@@ -217,10 +224,11 @@ class Mobius(nn.Module):
             activation=self.activation,
             norm_eps=self.norm_eps,
         )
-        if self.message_mode == "equivariant":
+        if self.uses_angular_state:
             self.direction_encoder = DirectionEncoder(
                 self.n_desc_angular, self.equivariant_channels, self.equivariant_l_max
             )
+        if self.message_mode == "equivariant":
             self.message_blocks = nn.ModuleList(
                 EquivariantBlock(
                     **message_params,
@@ -233,6 +241,14 @@ class Mobius(nn.Module):
             self.message_blocks = nn.ModuleList(
                 MessageBlock(**message_params, vector_channels=self.vector_channels)
                 for _ in range(self.message_layers)
+            )
+        if self.message_mode == "local_equivariant":
+            self.local_equivariant_update = LocalEquivariantUpdate(
+                hidden_dim=self.hidden_dim,
+                message_dim=self.message_dim,
+                equivariant_channels=self.equivariant_channels,
+                l_max=self.equivariant_l_max,
+                activation=self.activation,
             )
         # Preserve registration order for historical optimizer-state resumes.
         self.output_norm = output_norm
@@ -268,13 +284,15 @@ class Mobius(nn.Module):
         hidden = hidden + self.element_embedding(types)
         for block in self.residual_blocks:
             hidden = block(hidden)
-        if self.message_mode == "equivariant":
+        if self.uses_angular_state:
             if moments is None:
                 raise ValueError("Equivariant encoding requires angular moments.")
             angular = self.descriptor.angular
             direction = self.direction_encoder(
                 angular.normalized_moments(moments, self.equivariant_l_max)
             )
+            if self.message_mode == "local_equivariant":
+                return self.local_equivariant_update(hidden, direction)
             harmonics = angular.normalized_basis(edge_vectors, self.equivariant_l_max)
             for message_block in self.message_blocks:
                 hidden, direction = message_block(
@@ -319,7 +337,7 @@ class Mobius(nn.Module):
                 edge_vectors = edge.vectors.detach().requires_grad_(True)
                 moments = None
                 inputs = (descriptors, edge_vectors)
-                if self.message_mode == "equivariant":
+                if self.uses_angular_state:
                     # q uses the original moments. This sibling clone supplies
                     # an independent partial derivative for the direction path
                     # without cutting its parameter gradient to c_table.

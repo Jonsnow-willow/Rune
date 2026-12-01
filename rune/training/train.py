@@ -17,6 +17,10 @@ def train(
     model_params: dict,
 ):
     export_model = getattr(plugin, "export_model", None)
+    if export_model is not None:
+        supports_export = getattr(plugin, "supports_export", None)
+        if callable(supports_export) and not supports_export(model_params):
+            export_model = None
     return GradientTrainer(
         path,
         config,

@@ -1,8 +1,8 @@
 # RUNE and Möbius architecture
 
 RUNE provides a common training and fine-tuning workflow for atomistic
-potentials. Möbius is one model family implemented in that workflow; its Local,
-MP and EQ variants differ in the information exchanged between atoms. The
+potentials. Möbius variants differ in the states they retain at each atom and
+whether they exchange hidden features between atoms. The
 [Möbius-OAM model cards](../models/README.md) describe specific trained weights,
 their configurations and their evaluation results. An architecture selector
 alone does not identify a trained model.
@@ -53,8 +53,8 @@ weights-only fine-tuning starts a new optimization history. See
 
 ## Common Möbius energy model
 
-All three variants use an atomic energy sum, with an optional ZBL short-range
-repulsion term:
+All four variants sum atomic energies and can include a short-range ZBL
+repulsion term.
 
 $$
 E_\theta(\mathcal X)
@@ -83,25 +83,29 @@ weights.
 Forces and virials are derived from this same energy. The PyTorch path uses
 automatic differentiation for network partial derivatives and analytical
 contraction for descriptor geometry. MP and EQ also contribute explicit edge
-derivatives; EQ includes the angular-moment derivative carried by its
-directional branch. These paths are combined in
+derivatives from message passing. EQ and Local EQ include derivatives through
+their angular states. These paths are combined in
 [`model.py`](../rune/mobius/model.py), rather than fitting a separate force
 output. RUNE returns a nine-component virial per structure; its ASE interface
 converts the total virial to stress using $\boldsymbol\sigma=-\mathbf W/V$.
 
-## Local, MP and EQ
+## Möbius variants
 
 ```mermaid
 flowchart TD
     X["Elements, positions and periodic cell"] --> Q["Local invariant descriptors"]
     Q --> H["Scaling, element embedding and local residual blocks"]
     H --> L["Local: no hidden-feature messages"]
+    H --> A["Local EQ: atomwise angular contractions"]
     H --> M["MP: grouped scalar messages and transient vector aggregation"]
     X -->|"Edge geometry"| M
     H --> E["EQ: scalar messages and persistent angular states"]
-    X --> Y["Normalized angular moments and edge harmonics"]
+    X --> Y["Normalized angular moments"]
+    Y --> A
     Y --> E
+    X -->|"Edge geometry and harmonics"| E
     L --> R["Normalized scalar state and element-specific energy head"]
+    A -->|"Scalar state informed by angular norms"| R
     M -->|"Scalar state between blocks"| R
     E -->|"Scalar state informed by angular norms"| R
     R --> S["Atomic energy sum and optional ZBL"]
@@ -112,11 +116,12 @@ The branches are alternative models, not consecutive stages of a single
 network. Their names specify representation choices, not a guaranteed accuracy
 ranking.
 
-| Variant | Configuration selector | State retained between message blocks |
+| Atomic state | Local updates | Message passing |
 |---|---|---|
-| Local | `message_mode = "scalar"`, `message_layers = 0` | Local scalar features; no hidden-feature messages. |
-| MP | `message_mode = "scalar"`, `message_layers > 0` | Updated scalar features. |
-| EQ | `message_mode = "equivariant"`, `message_layers > 0` | Scalar features and angular states for each configured order. |
+| Invariant scalars | Local (`"scalar"`, 0 layers) | MP (`"scalar"`, positive layers) |
+| Scalars and equivariant angular states | Local EQ (`"local_equivariant"`, 0 layers) | EQ (`"equivariant"`, positive layers) |
+
+The selectors in the table are `message_mode` and `message_layers`.
 
 ### Local
 
@@ -126,6 +131,15 @@ descriptor. Setting the number of message layers to zero removes exchange of
 hidden atomic features, not the geometric neighbors used by the descriptor.
 Local weights must be trained for this architecture; deleting message layers
 from an MP checkpoint does not preserve its predictions.
+
+### Local EQ
+
+Local EQ projects normalized angular moments with the same `DirectionEncoder`
+as EQ. It contracts each angular order to squared norms and uses the same
+atomwise scalar update as EQ to incorporate those invariants before the energy
+head. The update uses only the state of the atom whose energy it contributes to.
+Neighbor geometry still enters through the local descriptor and angular moments.
+Local EQ uses its own trained weights.
 
 ### MP: scalar state with transient directional information
 
@@ -176,9 +190,9 @@ implemented transformations and derivative paths.
 
 The [ASE Calculator](../rune/mobius/interface/calculator.py) uses the PyTorch
 model for energy, force and stress evaluation. The separate
-[exporter](../rune/mobius/export.py) writes `mobius.txt`, including the branch,
-element order, dimensions, descriptor definitions, scaler, ZBL settings and
-parameters. Export does not refit or distill the model.
+[exporter](../rune/mobius/export.py) writes `mobius.txt` for Local, MP, and EQ,
+including the branch, element order, dimensions, descriptor definitions, scaler,
+ZBL settings and parameters. Local EQ runs through PyTorch and ASE.
 
 The optional [GPUMD adapter](../rune/mobius/install_gpumd.py) installs an explicit
 CUDA evaluator that reads the model dimensions at runtime. It uses cuBLAS for

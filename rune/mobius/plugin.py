@@ -66,9 +66,12 @@ def resolve_params(values: dict) -> dict:
             or resolved[name] < 0
         ):
             raise ValueError(f"{name} must be a nonnegative integer.")
-    if resolved["message_mode"] not in ("scalar", "equivariant"):
-        raise ValueError("message_mode must be 'scalar' or 'equivariant'.")
-    if resolved["message_mode"] == "equivariant":
+    mode = resolved["message_mode"]
+    if mode not in ("scalar", "equivariant", "local_equivariant"):
+        raise ValueError(
+            "message_mode must be 'scalar', 'equivariant', or 'local_equivariant'."
+        )
+    if mode != "scalar":
         channels = resolved["equivariant_channels"]
         order = resolved["equivariant_l_max"]
         if order is None:
@@ -81,16 +84,21 @@ def resolve_params(values: dict) -> dict:
             or not 1 <= order <= min(resolved["l_max"], 8)
         ):
             raise ValueError("equivariant_l_max must be in 1..min(l_max, 8).")
-        if resolved["message_layers"] < 1:
+        if mode == "equivariant" and resolved["message_layers"] < 1:
             raise ValueError("equivariant message_mode requires message_layers >= 1.")
+        if mode == "local_equivariant" and resolved["message_layers"] != 0:
+            raise ValueError("local_equivariant message_mode requires message_layers = 0.")
         resolved["equivariant_l_max"] = order
     else:
         if "equivariant_channels" in values or "equivariant_l_max" in values:
-            raise ValueError("Equivariant parameters require message_mode='equivariant'.")
+            raise ValueError(
+                "Equivariant parameters require message_mode='equivariant' or "
+                "'local_equivariant'."
+            )
         # Preserve the resolved identity of existing scalar/Local checkpoints.
         for name in ("message_mode", "equivariant_channels", "equivariant_l_max"):
             resolved.pop(name)
-    if resolved["hidden_dim"] % resolved["message_groups"] != 0:
+    if mode != "local_equivariant" and resolved["hidden_dim"] % resolved["message_groups"] != 0:
         raise ValueError("hidden_dim must be divisible by message_groups.")
     if resolved["message_basis_size"] is None:
         resolved["message_basis_size"] = resolved["k_max_radial"]
@@ -146,6 +154,10 @@ def build_calculator(artifact, **kwargs):
     from .interface.calculator import Calculator
 
     return Calculator(artifact, **kwargs)
+
+
+def supports_export(params: dict) -> bool:
+    return params.get("message_mode") != "local_equivariant"
 
 
 def export_model(model, path):

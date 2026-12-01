@@ -8,10 +8,12 @@ RUNE trains, fine-tunes, and deploys machine-learned interatomic potentials.
 It supports NEP4 and Möbius models, energy/force/virial training, ASE prediction,
 and native GPUMD deployment.
 
-Möbius provides three architectures: **Local** uses local invariant features,
-**MP** exchanges scalar features with transient directional messages, and
-**EQ** carries angular states between message blocks. This repository includes
-trained OAM weights for all three, with model cards and training configurations.
+Möbius provides four architectures. **Local** uses invariant features, **Local EQ**
+adds local angular states, **MP** exchanges scalar features with transient
+directional messages, and **EQ** carries angular states between message blocks.
+The repository includes trained OAM weights for Local, MP, and EQ, with model
+cards and training configurations. Local EQ supports training and ASE inference.
+[Local EQ configuration](docs/configuration.md#möbius-architectures)
 
 ## Setup
 

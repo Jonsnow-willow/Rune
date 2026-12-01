@@ -137,7 +137,8 @@ uses `blocks` local updates (three by default). Local requires its own trained
 weights; removing message blocks from a trained checkpoint does not preserve
 that model's predictions or benchmark results.
 
-For the **persistent equivariant branch**, use:
+**Möbius EQ** passes angular states between atoms. Select it with the following
+model settings.
 
 ```toml
 [model]
@@ -161,19 +162,38 @@ energy, including the additional angular-moment derivative path. See
 [the architecture guide](architecture.md#eq-persistent-angular-state-with-invariant-gates)
 for the equations and implementation mapping.
 
+**Möbius Local EQ** uses angular states with zero message layers.
+
+```toml
+[model]
+plugin = "rune.mobius"
+
+[model.params]
+elements = ["Fe", "C"]
+message_mode = "local_equivariant"
+message_layers = 0
+equivariant_channels = 8
+equivariant_l_max = 4
+l_max = 4
+```
+
+Local EQ uses the same angular encoder as EQ. It contracts the angular states
+at each atom and uses the resulting invariants to update that atom's scalar
+state before energy readout. The descriptor still uses neighbor geometry.
+See [Local EQ in the architecture guide](architecture.md#local-eq).
+
 `equivariant_channels` defaults to `8` and must be positive.
 `equivariant_l_max` defaults to the descriptor's `l_max` and must lie in
-`1..min(l_max, 8)`; `message_layers` must be at least one in equivariant mode.
-These are software defaults, not an optimized accuracy or speed prescription.
+`1..min(l_max, 8)`. These fields apply to both EQ variants. Set `message_layers`
+to at least one for `"equivariant"` and to zero for `"local_equivariant"`.
 `vector_channels` controls only the scalar branch's temporary vectors.
-Equivariant-only fields are rejected unless `message_mode = "equivariant"`.
-The default scalar mode omits the new default fields from resolved parameters,
-preserving existing Local/scalar checkpoint identities. Changing to the
-equivariant branch changes the architecture and requires a separate model.
+The default scalar mode preserves existing Local and MP checkpoint identities.
+Train Local EQ as a separate model with its own weights.
 
-The equivariant branch supports energy/force/virial fitting and RUNE checkpoints.
-All three branches also have a native CUDA GPUMD evaluator with lossless weight
-export; see [GPUMD deployment](deployment.md). The native evaluator reuses
+All four variants support energy/force/virial fitting, RUNE checkpoints, and ASE.
+Local, MP, and EQ also support lossless native CUDA export for
+[GPUMD deployment](deployment.md). Local EQ training saves RUNE checkpoints and
+skips native export. The native evaluator reuses
 per-model scratch buffers and skips initialization only for fully overwritten
 outputs. The native evaluator also caches a 1 Å skin neighbor list, uses per-center moment reductions,
 and evaluates normalization and energy heads with warp reductions.

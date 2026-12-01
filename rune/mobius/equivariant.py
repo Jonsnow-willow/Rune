@@ -1,6 +1,8 @@
-"""Persistent angular states with invariant gates and fixed-shape messages."""
+"""Angular state encoding, local updates and equivariant message passing."""
 
 from __future__ import annotations
+
+from collections.abc import Callable
 
 import torch
 import torch.nn as nn
@@ -37,6 +39,58 @@ class DirectionEncoder(nn.Module):
             moments = normalized_moments[..., start:stop]
             states.append(projection(moments.transpose(1, 2)).transpose(1, 2))
         return torch.cat(states, dim=-1)
+
+
+def _build_scalar_update(
+    input_dim: int,
+    message_dim: int,
+    hidden_dim: int,
+    make_activation: Callable[[], nn.Module],
+) -> nn.Sequential:
+    return nn.Sequential(
+        nn.Linear(input_dim, message_dim),
+        make_activation(),
+        nn.Linear(message_dim, hidden_dim),
+    )
+
+
+def _update_scalar_state(
+    hidden: torch.Tensor,
+    direction: torch.Tensor,
+    l_max: int,
+    update: nn.Module,
+    message_features: torch.Tensor | None = None,
+) -> torch.Tensor:
+    features = [] if message_features is None else [message_features]
+    for order in range(1, l_max + 1):
+        start, stop = order * order - 1, (order + 1) ** 2 - 1
+        features.append(direction[..., start:stop].square().sum(dim=-1))
+    return hidden + update(torch.cat(features, dim=-1))
+
+
+class LocalEquivariantUpdate(nn.Module):
+    """Fold the atom's own angular state into its scalar representation."""
+
+    def __init__(
+        self,
+        *,
+        hidden_dim: int,
+        message_dim: int,
+        equivariant_channels: int,
+        l_max: int,
+        activation: str,
+    ):
+        super().__init__()
+        self.l_max = l_max
+        self.update = _build_scalar_update(
+            l_max * equivariant_channels,
+            message_dim,
+            hidden_dim,
+            activation_factory(activation),
+        )
+
+    def forward(self, hidden: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
+        return _update_scalar_state(hidden, direction, self.l_max, self.update)
 
 
 class EquivariantBlock(nn.Module):
@@ -115,13 +169,29 @@ class EquivariantBlock(nn.Module):
             for _ in range(self.l_max)
         )
         self.message_norm = RMSNorm(hidden_dim, eps=norm_eps)
-        self.update = nn.Sequential(
-            nn.Linear(hidden_dim + angular_width, message_dim),
-            make_activation(),
-            nn.Linear(message_dim, hidden_dim),
+        self.update = _build_scalar_update(
+            hidden_dim + angular_width, message_dim, hidden_dim, make_activation
         )
 
     def forward(
+        self,
+        hidden: torch.Tensor,
+        direction: torch.Tensor,
+        types: torch.Tensor,
+        center: torch.Tensor,
+        neighbor: torch.Tensor,
+        vectors: torch.Tensor,
+        harmonics: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        scalar_message, new_direction = self._aggregate(
+            hidden, direction, types, center, neighbor, vectors, harmonics
+        )
+        new_hidden = _update_scalar_state(
+            hidden, new_direction, self.l_max, self.update, self.message_norm(scalar_message)
+        )
+        return new_hidden, new_direction
+
+    def _aggregate(
         self,
         hidden: torch.Tensor,
         direction: torch.Tensor,
@@ -211,13 +281,4 @@ class EquivariantBlock(nn.Module):
                 updated_states.append(direction[..., start:stop] + increment)
             new_direction = torch.cat(updated_states, dim=-1)
 
-        angular_invariants = []
-        for order in range(1, self.l_max + 1):
-            start, stop = order * order - 1, (order + 1) ** 2 - 1
-            angular_invariants.append(
-                new_direction[..., start:stop].square().sum(dim=-1)
-            )
-        update_input = torch.cat(
-            (self.message_norm(scalar_message), *angular_invariants), dim=-1
-        )
-        return hidden + self.update(update_input), new_direction
+        return scalar_message, new_direction
