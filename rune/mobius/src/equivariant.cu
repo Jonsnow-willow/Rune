@@ -90,6 +90,7 @@ __global__ void invariants_kernel(int atoms,int channels,int maximum,int compone
   invariants[k]=sum;
 }
 
+template <bool Accumulate>
 __global__ void invariants_backward_kernel(int atoms,int channels,int maximum,int components,
     const double* direction,const double* dinvariants,const double* downstream,double* result) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
@@ -97,7 +98,10 @@ __global__ void invariants_backward_kernel(int atoms,int channels,int maximum,in
   int c=k%channels,l=(k/channels)%maximum+1,i=k/(maximum*channels);
   for(int m=l*l-1;m<(l+1)*(l+1)-1;++m) {
     size_t index=(size_t(i)*channels+c)*components+m;
-    result[index]=downstream[index]+2.0*direction[index]*dinvariants[k];
+    if (Accumulate)
+      result[index]=downstream[index]+2.0*direction[index]*dinvariants[k];
+    else
+      result[index]=2.0*direction[index]*dinvariants[k];
   }
 }
 
@@ -173,6 +177,51 @@ Tensor direction_backward(const Model& m,const Tensor& ddirection) {
   return result;
 }
 
+struct LocalEquivariantCache {
+  Tensor direction, update_pre;
+};
+
+Tensor local_equivariant_forward(const Model& model, const Tensor& hidden, const Tensor& moments,
+                                 std::shared_ptr<LocalEquivariantCache>& state) {
+  state = std::make_shared<LocalEquivariantCache>();
+  state->direction = direction_forward(model, moments);
+  const int channels = model.i("equivariant_channels");
+  const int order = model.i("equivariant_l_max");
+  const int components = order * (order + 2);
+  const int activation = model.i("activation");
+  Tensor invariants(hidden.rows, order * channels, Init::uninitialized);
+  if (invariants.size()) {
+    invariants_kernel<<<blocks(invariants.size()), threads>>>(hidden.rows, channels, order,
+        components, state->direction.data(), invariants.data());
+    launch_check();
+  }
+  state->update_pre = linear(invariants, model.t("local_equivariant_update.update.0.weight"),
+                             model.t("local_equivariant_update.update.0.bias"));
+  Tensor active = activate(state->update_pre, activation);
+  Tensor update = linear(active, model.t("local_equivariant_update.update.2.weight"),
+                         model.t("local_equivariant_update.update.2.bias"));
+  return add(hidden, update);
+}
+
+Tensor local_equivariant_backward(const Model& model, const LocalEquivariantCache& state,
+                                  const Tensor& dh) {
+  const int channels = model.i("equivariant_channels");
+  const int order = model.i("equivariant_l_max");
+  const int components = order * (order + 2);
+  const int activation = model.i("activation");
+  Tensor dactive = linear_backward(dh, model.t("local_equivariant_update.update.2.weight"));
+  Tensor dpre = activate_backward(state.update_pre, dactive, activation);
+  Tensor dinvariants = linear_backward(dpre, model.t("local_equivariant_update.update.0.weight"));
+  Tensor ddirection(state.direction.rows, state.direction.cols, Init::uninitialized);
+  if (dinvariants.size()) {
+    invariants_backward_kernel<false><<<blocks(dinvariants.size()), threads>>>(
+        state.direction.rows, channels, order, components, state.direction.data(),
+        dinvariants.data(), nullptr, ddirection.data());
+    launch_check();
+  }
+  return direction_backward(model, ddirection);
+}
+
 struct EquivariantCache {
   Tensor hidden,direction,harmonics,normalized,mixed,new_direction;
   Tensor edge_pre,edge_hidden,group_logits,values,direction_logits,scalar_sum;
@@ -238,7 +287,7 @@ void equivariant_backward(const Model& m,const std::string& p,const Edges& e,
   Tensor dinvariants=slice(dinput,dhidden.cols,aw);
   Tensor dnew_direction(ddirection.rows,ddirection.cols,Init::uninitialized);
   if(dinvariants.size()) {
-    invariants_backward_kernel<<<blocks(dinvariants.size()),threads>>>(e.atoms,channels,maximum,components,
+    invariants_backward_kernel<true><<<blocks(dinvariants.size()),threads>>>(e.atoms,channels,maximum,components,
       c.new_direction.data(),dinvariants.data(),ddirection.data(),dnew_direction.data()); launch_check();
   }
   previous_direction=add(dnew_direction,Tensor(dnew_direction.rows,dnew_direction.cols));

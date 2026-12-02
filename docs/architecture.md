@@ -190,9 +190,9 @@ implemented transformations and derivative paths.
 
 The [ASE Calculator](../rune/mobius/interface/calculator.py) uses the PyTorch
 model for energy, force and stress evaluation. The separate
-[exporter](../rune/mobius/export.py) writes `mobius.txt` for Local, MP, and EQ,
+[exporter](../rune/mobius/export.py) writes `mobius.txt` for all four variants,
 including the branch, element order, dimensions, descriptor definitions, scaler,
-ZBL settings and parameters. Local EQ runs through PyTorch and ASE.
+ZBL settings and parameters.
 
 The optional [GPUMD adapter](../rune/mobius/install_gpumd.py) installs an explicit
 CUDA evaluator that reads the model dimensions at runtime. It uses cuBLAS for
@@ -206,12 +206,11 @@ and the transposed atomic-virial conventions between RUNE and GPUMD. See the
 
 The native interface rejects neighbor overflow, unsupported partial-system
 potential assignments and intermediate workloads outside its 32-bit indexing
-range. For MP and EQ it also rejects heat-current observables:
-`compute_hac`, `compute_hnemd`, `compute_hnemdec`, `compute_shc` and
-`compute ... jp`. Correct forces and total virial do not establish a valid
-atomic heat-current partition for a multi-hop model. The Local path is not
-blocked by that check, but its heat-current partition and long-time transport
-properties are not validated by interface parity alone.
+range. The native Local variant is the only one that currently accepts the
+heat-current observables `compute_hac`, `compute_hnemd`, `compute_hnemdec`,
+`compute_shc`, and `compute ... jp`.
+Interface parity covers energy, forces and total virial. Validation of the
+atomic heat-current partition and long-time transport requires separate tests.
 
 ## Architecture and model evidence
 

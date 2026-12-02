@@ -42,7 +42,7 @@ def install_gpumd(path):
         f'    potential.reset(new Mobius({filename}, number_of_atoms));\n'
         '    if (mobius_heat_current_requested_ &&\n'
         '        !static_cast<Mobius*>(potential.get())->supports_heat_current())\n'
-        '      PRINT_INPUT_ERROR("Möbius message models do not yet support heat-current/HNEMD observables.");\n'
+        '      PRINT_INPUT_ERROR("This Möbius architecture does not yet support heat-current/HNEMD observables.");\n'
         '  } else\n#endif\n' + anchor)
     if "void Force::check_mobius_heat_current" not in force:
         force += '''
@@ -54,11 +54,15 @@ void Force::check_mobius_heat_current(bool requested)
   for (const auto& potential : potentials) {
     const auto* model = dynamic_cast<const Mobius*>(potential.get());
     if (model && !model->supports_heat_current())
-      PRINT_INPUT_ERROR("Möbius message models do not yet support heat-current/HNEMD observables.");
+      PRINT_INPUT_ERROR("This Möbius architecture does not yet support heat-current/HNEMD observables.");
   }
 }
 #endif
 '''
+    force = force.replace(
+        "Möbius message models do not yet support heat-current/HNEMD observables.",
+        "This Möbius architecture does not yet support heat-current/HNEMD observables.",
+    )
     header = _once(texts["header"], "mobius_heat_current_requested_", "  Force(void);",
         '  Force(void);\n#ifdef GPUMD_MOBIUS\n'
         '  void check_mobius_heat_current(bool requested);\n'

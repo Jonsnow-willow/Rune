@@ -190,10 +190,9 @@ to at least one for `"equivariant"` and to zero for `"local_equivariant"`.
 The default scalar mode preserves existing Local and MP checkpoint identities.
 Train Local EQ as a separate model with its own weights.
 
-All four variants support energy/force/virial fitting, RUNE checkpoints, and ASE.
-Local, MP, and EQ also support lossless native CUDA export for
-[GPUMD deployment](deployment.md). Local EQ training saves RUNE checkpoints and
-skips native export. The native evaluator reuses
+All four variants support energy/force/virial fitting, RUNE checkpoints, ASE,
+and lossless native CUDA export for [GPUMD deployment](deployment.md).
+The native evaluator reuses
 per-model scratch buffers and skips initialization only for fully overwritten
 outputs. The native evaluator also caches a 1 Å skin neighbor list, uses per-center moment reductions,
 and evaluates normalization and energy heads with warp reductions.

@@ -12,7 +12,8 @@ Möbius provides four architectures. **Local** uses invariant features, **Local 
 adds local angular states, **MP** exchanges scalar features with transient
 directional messages, and **EQ** carries angular states between message blocks.
 The repository includes trained OAM weights for Local, MP, and EQ, with model
-cards and training configurations. Local EQ supports training and ASE inference.
+cards and training configurations. All four architectures support training,
+ASE inference, and native GPUMD deployment.
 [Local EQ configuration](docs/configuration.md#möbius-architectures)
 
 ## Setup

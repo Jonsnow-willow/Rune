@@ -3,8 +3,7 @@
 #include "force/potential.cuh"
 #include "kernels.cuh"
 
-// GPUMD integration for the same exported Local, scalar-message and
-// persistent-equivariant weights used by the Python reference.
+// GPUMD integration for the exported weights used by the Python reference.
 class Mobius : public Potential {
 public:
   struct NeighborStats {
@@ -15,7 +14,9 @@ public:
   Mobius(const char* model_path, int number_of_atoms);
   void compute(Box&, const GPU_Vector<int>&, const GPU_Vector<double>&,
                GPU_Vector<double>&, GPU_Vector<double>&, GPU_Vector<double>&) override;
-  bool supports_heat_current() const { return model_.i("message_layers") == 0; }
+  bool supports_heat_current() const {
+    return model_.i("message_mode") == 0 && model_.i("message_layers") == 0;
+  }
   const mobius_native::ScratchStats& scratch_stats() const { return scratch_->stats(); }
   const NeighborStats& neighbor_stats() const { return neighbor_stats_; }
 

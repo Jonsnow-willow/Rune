@@ -156,10 +156,6 @@ def build_calculator(artifact, **kwargs):
     return Calculator(artifact, **kwargs)
 
 
-def supports_export(params: dict) -> bool:
-    return params.get("message_mode") != "local_equivariant"
-
-
 def export_model(model, path):
     from .export import export_model as write_model
 

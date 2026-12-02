@@ -50,12 +50,14 @@ class NativeExportTests(unittest.TestCase):
     def test_export_preserves_all_weights_scaler_elements_and_zbl(self):
         flexible = dict(rc_inner=0.0, rc_outer=0.0, flexible=True,
                         parameters=[[0.5, 1.8, .18, 3.2, .51, .94, .28, .40, .03, .20]] * 3)
-        for mode in ("local", "scalar", "equivariant"):
+        modes = {"local": 0, "scalar": 0, "equivariant": 1, "local_equivariant": 2}
+        for mode, native_mode in modes.items():
             for dtype in (torch.float32, torch.float64):
                 for zbl in (None, [1.0, 2.0], flexible):
                     with self.subTest(mode=mode, dtype=dtype, zbl=zbl):
-                        changes = dict(message_layers=0 if mode == "local" else 2, zbl=zbl)
-                        if mode == "equivariant":
+                        layers = 0 if mode in ("local", "local_equivariant") else 2
+                        changes = dict(message_layers=layers, zbl=zbl)
+                        if mode in ("equivariant", "local_equivariant"):
                             changes.update(message_mode=mode, equivariant_channels=3)
                         model = _model(**changes).to(dtype=dtype)
                         model.set_descriptor_scaler(torch.linspace(.4, 1.6, model.input_dim))
@@ -66,7 +68,7 @@ class NativeExportTests(unittest.TestCase):
                             elements, ints, reals, tensors = _read_export(path)
                         self.assertEqual(elements, ["Fe", "C"])
                         self.assertEqual(ints["message_layers"], changes["message_layers"])
-                        self.assertEqual(ints["message_mode"], int(mode == "equivariant"))
+                        self.assertEqual(ints["message_mode"], native_mode)
                         self.assertEqual(ints["zbl_enabled"], int(zbl is not None))
                         self.assertEqual(reals["rcut_radial"], model.params["rcut_radial"])
                         for key, value in before.items():

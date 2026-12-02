@@ -4,7 +4,7 @@ python mobius_neighbor_harness.py --repo /path/to/Rune \
     --binary /path/to/mobius_neighbor_harness --output /path/to/new/result-folder
 
 Add --prepare-only to export inputs and compute CPU references without GPU work.
-The default three small, fixed models exercise the same compiled implementation.
+The default four small, fixed models exercise the same compiled implementation.
 """
 from __future__ import annotations
 
@@ -117,8 +117,8 @@ def main():
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--prepare-only", action="store_true")
-    parser.add_argument("--modes", nargs="+", choices=["local", "scalar", "equivariant"],
-                        default=["local", "scalar", "equivariant"])
+    modes = ("local", "local_equivariant", "scalar", "equivariant")
+    parser.add_argument("--modes", nargs="+", choices=modes, default=modes)
     args = parser.parse_args()
     if not args.prepare_only and args.binary is None:
         parser.error("--binary is required unless --prepare-only is set")

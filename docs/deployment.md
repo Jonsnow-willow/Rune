@@ -32,12 +32,14 @@ the input and output paths:
 | Model | Input weight | Suggested output |
 | --- | --- | --- |
 | Local | `models/mobius-oam-loc/model.pt` | `runs/gpumd-loc/mobius.txt` |
+| Local EQ | A Local EQ training checkpoint | `runs/gpumd-local-eq/mobius.txt` |
 | MP | `models/mobius-oam-mp/model.pt` | `runs/gpumd-mp/mobius.txt` |
 | EQ | `models/mobius-oam-eq/model.pt` | `runs/gpumd-eq/mobius.txt` |
 
 The same API accepts a full Möbius training checkpoint, including one from
-your own fine-tuning run. Export preserves the model values; it does not
-distill the model or fit a different potential.
+your own fine-tuning run. Export preserves the model values. Local EQ uses a
+new mode in the same `mobius1` schema and requires an adapter that recognizes
+that mode.
 
 ## Compile GPUMD with Möbius
 
@@ -59,9 +61,9 @@ GPUMD revision and deployment GPU:
 make -C runs/GPUMD/src -f makefile_mobius gpumd
 ```
 
-Local, MP and EQ use the same evaluator; model dimensions and weights are read
-from `mobius.txt` at runtime. The enabled build retains other potential types
-and uses FP64 arithmetic and cuBLAS for the Möbius evaluator.
+Local, Local EQ, MP and EQ use the same evaluator. It reads model dimensions
+and weights from `mobius.txt` at runtime. The enabled build retains other
+potential types and uses FP64 arithmetic and cuBLAS for the Möbius evaluator.
 
 Alternatively, after installing the adapter sources, build with CMake:
 
@@ -99,10 +101,10 @@ virials, including periodic images in small cells and the configured ZBL term.
 
 Partial-system potential assignments are not supported. Exceeding a configured
 neighbor limit produces an error rather than silently truncating the list.
-MP and EQ reject heat-current observables (`compute_hac`, `compute_hnemd`,
-`compute_hnemdec`, `compute_shc`, and `compute ... jp`), because conservative
-forces and total virial do not establish the required multi-hop atomic
-heat-current partition. Validation and performance results are discussed in
+Heat-current observables (`compute_hac`, `compute_hnemd`, `compute_hnemdec`,
+`compute_shc`, and `compute ... jp`) are available for Local. The other Möbius
+variants require separate validation of their atomic heat-current partition.
+Validation and performance results are discussed in
 the [technical report](../paper/paper.md).
 
 ## NEP export

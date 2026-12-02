@@ -31,9 +31,13 @@ from rune.mobius.model import Mobius
 from rune.mobius.plugin import load_model, resolve_params
 
 
+MODES = ("local", "local_equivariant", "scalar", "equivariant")
+
+
 def model_for(mode, **changes):
+    layers = 0 if mode in ("local", "local_equivariant") else 2
     config = dict(elements=["Fe", "C"], hidden_dim=8, ffn_dim=12, blocks=1,
-                  message_layers=0 if mode == "local" else 2, message_dim=8,
+                  message_layers=layers, message_dim=8,
                   message_groups=2, pair_dim=3, vector_channels=2,
                   message_basis_size=3, rcut_radial=3.8, rcut_angular=3.5,
                   n_max_radial=1, n_max_angular=1,
@@ -41,8 +45,8 @@ def model_for(mode, **changes):
                   l_max=4, l_max_4body=2, l_max_5body=1,
                   has_q_112=1, has_q_123=1, has_q_233=1, has_q_134=1,
                   max_neighbors_radial=128, max_neighbors_angular=128)
-    if mode == "equivariant":
-        config.update(message_mode="equivariant", equivariant_channels=3,
+    if mode in ("equivariant", "local_equivariant"):
+        config.update(message_mode=mode, equivariant_channels=3,
                       equivariant_l_max=4)
     config.update(changes)
     torch.manual_seed(20261021)
@@ -142,9 +146,14 @@ class NativeGPUMDTests(unittest.TestCase):
             self.assertEqual(check.returncode, 0, check.stdout)
 
     def run_model(self, model, atoms, name, steps=1, extra="", expect_failure=False,
-                  velocities=None, time_step=.001, frames=None):
+                  velocities=None, time_step=.001, frames=None, edit_model_text=None):
         with run_directory(name) as path:
-            export_model(model, path / "mobius.txt")
+            model_path = export_model(model, path / "mobius.txt")
+            if edit_model_text is not None:
+                original = model_path.read_text()
+                edited = edit_model_text(original)
+                self.assertNotEqual(edited, original)
+                model_path.write_text(edited)
             # Explicit velocities make the short MD test deterministic (A/fs).
             atoms = atoms.copy()
             atoms.set_array("vel", np.zeros((len(atoms), 3)) if velocities is None
@@ -194,39 +203,41 @@ class NativeGPUMDTests(unittest.TestCase):
                       [.30,.75,.19],[.68,.63,.81]],
                      cell=[[4.1,.1,.2],[.0,4.3,.1],[.1,.0,4.5]], pbc=True)
 
-    def test_three_modes_triclinic_periodic_images(self):
-        for mode in ("local", "scalar", "equivariant"):
+    def test_four_modes_triclinic_periodic_images(self):
+        for mode in MODES:
             with self.subTest(mode=mode):
                 self.run_model(model_for(mode), self.small_atoms(), mode+"-small")
 
-    def test_three_modes_large_cell_gpu_bins(self):
+    def test_four_modes_large_cell_gpu_bins(self):
         atoms = Atoms("FeCFeCFeC", positions=[[.2,.3,.4],[19.2,.6,.4],[2.,1.,.7],
                       [8.,7.,9.],[9.8,7.2,8.1],[14.,14.,14.]],
                       cell=[[20.,.2,.4],[0.,20.5,.3],[.2,0.,21.]], pbc=True)
-        for mode in ("local", "scalar", "equivariant"):
+        for mode in MODES:
             with self.subTest(mode=mode):
                 self.run_model(model_for(mode), atoms, mode+"-large")
 
     def test_empty_edges_and_runtime_model_dimensions(self):
         atoms = Atoms("FeC", positions=[[2.,2.,2.],[12.,12.,12.]], cell=[30.,30.,30.], pbc=True)
-        for mode in ("local", "scalar", "equivariant"):
+        for mode in MODES:
             with self.subTest(mode=mode):
                 model = model_for(mode, hidden_dim=16, ffn_dim=24, message_dim=12,
                                   blocks=2, activation="tanh")
                 self.run_model(model, atoms, mode+"-empty")
 
     def test_angular_cutoff_above_radial_and_zbl(self):
-        model = model_for("equivariant", rcut_radial=3., rcut_angular=4.2,
-                          zbl=[.8,2.8], equivariant_l_max=2)
-        self.run_model(model, self.small_atoms(), "angular-zbl")
+        for mode in ("equivariant", "local_equivariant"):
+            with self.subTest(mode=mode):
+                model = model_for(mode, rcut_radial=3., rcut_angular=4.2,
+                                  zbl=[.8,2.8], equivariant_l_max=2)
+                self.run_model(model, self.small_atoms(), mode+"-angular-zbl")
 
     def test_short_nve_matches_reference_each_step(self):
-        for mode in ("local", "scalar", "equivariant"):
+        for mode in MODES:
             with self.subTest(mode=mode):
                 self.run_model(model_for(mode), self.small_atoms(), mode+"-nve", steps=10)
 
     def test_non_warp_aligned_network_channels(self):
-        for mode in ("local", "scalar", "equivariant"):
+        for mode in MODES:
             with self.subTest(mode=mode):
                 self.run_model(model_for(mode, hidden_dim=36, ffn_dim=53,
                     message_dim=15, message_groups=3, blocks=2),
@@ -258,7 +269,7 @@ class NativeGPUMDTests(unittest.TestCase):
         # while radial/message edges must change from absent to present.
         atoms = Atoms("FeC", positions=[[15.,15.,15.], [19.2,15.,15.]],
                       cell=[40.,40.,40.], pbc=True)
-        for mode in ("local", "scalar", "equivariant"):
+        for mode in MODES:
             with self.subTest(mode=mode):
                 model = model_for(mode)
                 frames = []
@@ -277,7 +288,7 @@ class NativeGPUMDTests(unittest.TestCase):
         atoms = Atoms("FeCFe", positions=[[15.,15.,15.], [20.,15.,15.], [25.,16.3,15.]],
                       cell=[40.,40.,40.], pbc=True)
         velocities = [[0.,0.,0.], [0.,0.,0.], [-30.,0.,0.]]
-        for mode in ("local", "scalar", "equivariant"):
+        for mode in MODES:
             with self.subTest(mode=mode):
                 model = model_for(mode, blocks=2)
                 frames = []
@@ -296,6 +307,8 @@ class NativeGPUMDTests(unittest.TestCase):
         small = self.small_atoms()
         small.pbc = [True, False, True]
         self.run_model(model_for("local", activation="gelu"), small, "mixed-small-gelu")
+        self.run_model(model_for("local_equivariant", activation="gelu"),
+                       small, "mixed-local-equivariant-gelu")
         large = self.small_atoms()
         large.set_cell([[20.,.2,.4],[0.,20.5,.3],[.2,0.,21.]])
         large.pbc = [True, False, True]
@@ -305,25 +318,41 @@ class NativeGPUMDTests(unittest.TestCase):
                    parameters=[[.5,2.8,*coefficients]]*3)
         self.run_model(model_for("equivariant", zbl=zbl), small, "flexible-zbl")
 
-    def test_message_heat_current_is_rejected(self):
-        for mode in ("scalar", "equivariant"):
+    def test_heat_current_is_rejected_outside_local_mode(self):
+        for mode in ("scalar", "equivariant", "local_equivariant"):
             with self.subTest(mode=mode):
                 output = self.run_model(model_for(mode), self.small_atoms(), mode+"-heat",
                     extra="compute_hnemd 1 0.001 0 0\n", expect_failure=True)
-                self.assertIn("do not yet support heat-current/HNEMD", output)
+                self.assertIn("support heat-current/HNEMD", output)
         output = self.run_model(model_for("equivariant"),self.small_atoms(),"eq-compute-jp",
             extra="compute 1 1 jp\n",expect_failure=True)
-        self.assertIn("do not yet support heat-current/HNEMD",output)
+        self.assertIn("support heat-current/HNEMD",output)
 
     def test_neighbor_capacity_is_rejected(self):
         output = self.run_model(model_for("local",max_neighbors_radial=1),self.small_atoms(),
                                 "neighbor-capacity",expect_failure=True)
         self.assertIn("neighbor capacity exceeded",output)
 
+    def test_native_local_equivariant_rejects_nonzero_message_layers(self):
+        output = self.run_model(
+            model_for("local_equivariant"), self.small_atoms(), "local-equivariant-layers",
+            expect_failure=True,
+            edit_model_text=lambda text: text.replace("\nmessage_layers 0\n", "\nmessage_layers 1\n"),
+        )
+        self.assertIn("invalid local equivariant dimensions or message layer count", output)
+
     @unittest.skipUnless(os.environ.get("RUNE_GPUMD_CHECKPOINT"),"No trained checkpoint selected")
     def test_trained_checkpoint_weights_and_runtime_dimensions(self):
         model=load_model(os.environ["RUNE_GPUMD_CHECKPOINT"],device="cpu").double().eval()
         self.run_model(model,self.small_atoms(),"trained-checkpoint")
+
+    def test_trained_local_equivariant_checkpoint(self):
+        from test_mobius_local_equivariant import train_local_equivariant_checkpoint
+
+        with run_directory("local-equivariant-training") as path:
+            checkpoint = train_local_equivariant_checkpoint(path)
+            model = load_model(checkpoint, device="cpu").double().eval()
+            self.run_model(model, self.small_atoms(), "trained-local-equivariant")
 
     def test_positions_outside_multiple_periods(self):
         atoms=Atoms("FeCFeC",positions=[[1.,1.,1.],[64.7,1.,1.],[8.,8.,8.],[-55.8,8.,8.]],

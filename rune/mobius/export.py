@@ -17,6 +17,9 @@ import torch
 from .descriptor import Q123_TERMS, Q233_TERMS, Q134_TERMS, _complex_power_terms
 
 
+_MESSAGE_MODES = {"scalar": 0, "equivariant": 1, "local_equivariant": 2}
+
+
 def _basis_terms(angular):
     """Sparse real angular polynomials: component, coefficient, x/y/z powers."""
     rows, offsets = [], [0]
@@ -78,7 +81,8 @@ def _invariant_terms(angular):
 
 def export_data(model):
     """Build the native schema without changing model weights, device or dtype."""
-    if model.message_mode not in ("scalar", "equivariant"):
+    mode = _MESSAGE_MODES.get(model.message_mode)
+    if mode is None:
         raise NotImplementedError(
             f"Native GPUMD export does not support Möbius mode {model.message_mode!r}."
         )
@@ -96,7 +100,7 @@ def export_data(model):
     activations = {"tanh": 0, "silu": 1, "swish": 1, "gelu": 2}
     ints.update(
         n_types=model.n_elements, num_L=model.num_L, input_dim=model.input_dim,
-        message_mode=int(model.message_mode == "equivariant"),
+        message_mode=mode,
         equivariant_channels=model.equivariant_channels,
         equivariant_l_max=model.equivariant_l_max,
         activation=activations[model.activation.strip().lower()],

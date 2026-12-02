@@ -266,6 +266,11 @@ Tensor message_backward(const Model&, const std::string& prefix, const Edges&,
 struct EquivariantCache;
 Tensor direction_forward(const Model&, const Tensor& moments);
 Tensor direction_backward(const Model&, const Tensor& d_direction);
+struct LocalEquivariantCache;
+Tensor local_equivariant_forward(const Model&, const Tensor& hidden, const Tensor& moments,
+                                 std::shared_ptr<LocalEquivariantCache>&);
+// Return the raw angular-moment gradient. The residual hidden gradient is dh.
+Tensor local_equivariant_backward(const Model&, const LocalEquivariantCache&, const Tensor& dh);
 void equivariant_forward(const Model&, const std::string& prefix, const Edges&,
                          const Tensor& h, const Tensor& direction, const Tensor& harmonics,
                          Tensor& new_h, Tensor& new_direction, std::shared_ptr<EquivariantCache>&);

@@ -61,6 +61,29 @@ def _atomic_energies(model, batch, state, moments):
     )
 
 
+def train_local_equivariant_checkpoint(run):
+    """Run one CPU training epoch and return a Local EQ checkpoint for native tests."""
+    model_config = [f"{key} = {value!r}" for key, value in _CONFIG.items()]
+    config = [
+        '[model]', 'plugin = "rune.mobius"', '[model.params]', *model_config,
+        '[data]', 'batch_size = 1', '[optimizer]', 'epochs = 1',
+        '[runtime]', 'device = "cpu"', 'export_every = 1',
+    ]
+    (run / "rune.toml").write_text("\n".join(config))
+    frames = []
+    for distance in (1.0, 1.4):
+        atoms = Atoms("FeC", positions=[[0, 0, 0], [distance, 0.1, 0]], cell=[8, 8, 8])
+        atoms.calc = SinglePointCalculator(
+            atoms, energy=distance**2, forces=[[0, 0, 0]] * 2, stress=[0] * 6,
+        )
+        frames.append(atoms)
+    write(run / "train.xyz", frames, format="extxyz")
+
+    with redirect_stdout(io.StringIO()):
+        main(["train", str(run)])
+    return run / "checkpoints" / "last.pt"
+
+
 class MobiusLocalEquivariantTests(unittest.TestCase):
     def test_rotation_transforms_energy_force_and_virial(self):
         model = _model()
@@ -122,28 +145,11 @@ class MobiusLocalEquivariantTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "message_layers"):
             resolve_params({**_CONFIG, "message_layers": 1})
 
-    def test_training_and_resume_keep_pytorch_checkpoint_without_native_export(self):
+    def test_training_and_resume_keep_checkpoint_and_native_export(self):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)
-            model_config = [f"{key} = {value!r}" for key, value in _CONFIG.items()]
-            config = [
-                '[model]', 'plugin = "rune.mobius"', '[model.params]', *model_config,
-                '[data]', 'batch_size = 1', '[optimizer]', 'epochs = 1',
-                '[runtime]', 'device = "cpu"', 'export_every = 1',
-            ]
-            (run / "rune.toml").write_text("\n".join(config))
-            frames = []
-            for distance in (1.0, 1.4):
-                atoms = Atoms("FeC", positions=[[0, 0, 0], [distance, 0.1, 0]], cell=[8, 8, 8])
-                atoms.calc = SinglePointCalculator(
-                    atoms, energy=distance**2, forces=[[0, 0, 0]] * 2, stress=[0] * 6,
-                )
-                frames.append(atoms)
-            write(run / "train.xyz", frames, format="extxyz")
-
-            checkpoint_path = run / "checkpoints" / "last.pt"
+            checkpoint_path = train_local_equivariant_checkpoint(run)
             with redirect_stdout(io.StringIO()):
-                main(["train", str(run)])
                 main(["train", str(run), "--resume", str(checkpoint_path), "--epochs", "2"])
 
             checkpoint = read_checkpoint(checkpoint_path)
@@ -157,7 +163,8 @@ class MobiusLocalEquivariantTests(unittest.TestCase):
             self.assertEqual(restored.params["message_mode"], "local_equivariant")
             for key, value in restored.state_dict().items():
                 torch.testing.assert_close(value, checkpoint["model_state_dict"][key], rtol=0, atol=0)
-            self.assertFalse(list(run.glob("exports/*")))
+            self.assertTrue((run / "exports" / "mobius_epoch_1.txt").is_file())
+            self.assertTrue((run / "exports" / "mobius_epoch_2.txt").is_file())
 
             atoms = _atoms()
             atoms.calc = build_calculator(checkpoint_path, device="cpu", compute_stress=True)
@@ -169,10 +176,9 @@ class MobiusLocalEquivariantTests(unittest.TestCase):
                 self.assertEqual(np.shape(values), shape)
                 self.assertTrue(np.isfinite(values).all())
 
-            native_model = run / "mobius.txt"
-            with self.assertRaisesRegex(NotImplementedError, "GPUMD.*local_equivariant"):
-                export_model(restored, native_model)
-            self.assertFalse(native_model.exists())
+            native_model = export_model(restored, run / "mobius.txt")
+            self.assertIn("\nmessage_mode 2\n", native_model.read_text())
+            self.assertEqual(native_model.read_bytes(), (run / "exports" / "mobius.txt").read_bytes())
 
 
 if __name__ == "__main__":
