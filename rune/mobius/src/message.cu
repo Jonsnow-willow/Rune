@@ -230,9 +230,9 @@ void scalar_aggregate_backward(const Edges& e,const Tensor& logits,const Tensor&
 }
 
 struct MessageCache {
-  Tensor hidden,normalized,edge_pre,edge_hidden,group_logits,values,scalar_sum;
-  Tensor vector_logits,source,vector_sum,mixed;
-  Tensor update_input,update_pre,update_active;
+  Tensor hidden,edge_pre,group_logits,values,scalar_sum;
+  Tensor vector_logits,source,mixed;
+  Tensor update_pre;
   EdgeGeometry geometry;
 };
 
@@ -246,30 +246,33 @@ Tensor message_forward(const Model& m,const std::string& p,const Edges& e,
   // kernel writes every channel, including zeros for isolated atoms.
   Tensor invariants(e.atoms,channels,e.count ? Init::uninitialized : Init::zero);
   if(e.count) {
-    c.normalized=norm(hidden,m.t(p+".input_norm.weight"),eps);
+    Tensor normalized=norm(hidden,m.t(p+".input_norm.weight"),eps);
     c.geometry=edge_geometry(m,p,e);
     c.edge_pre=linear(c.geometry.features,m.t(p+".edge_mlp.0.weight"),m.t(p+".edge_mlp.0.bias"));
-    c.edge_hidden=activate(c.edge_pre,activation);
-    c.group_logits=linear(c.edge_hidden,m.t(p+".group_gate.weight"),m.t(p+".group_gate.bias"));
-    c.values=linear(c.normalized,m.t(p+".value_projection.weight"));
+    c.geometry.features=Tensor();
+    Tensor edge_hidden=activate(c.edge_pre,activation);
+    c.group_logits=linear(edge_hidden,m.t(p+".group_gate.weight"),m.t(p+".group_gate.bias"));
+    c.values=linear(normalized,m.t(p+".value_projection.weight"));
     c.scalar_sum=scalar_aggregate(e,c.group_logits,c.geometry.cutoff,c.values);
     if(channels) {
-      c.vector_logits=linear(c.edge_hidden,m.t(p+".vector_gate.weight"),m.t(p+".vector_gate.bias"));
-      c.source=linear(c.normalized,m.t(p+".vector_source.weight"));
-      c.vector_sum=Tensor(e.atoms,channels*3);
+      c.vector_logits=linear(edge_hidden,m.t(p+".vector_gate.weight"),m.t(p+".vector_gate.bias"));
+      c.source=linear(normalized,m.t(p+".vector_source.weight"));
+      Tensor vector_sum(e.atoms,channels*3);
       c.mixed=Tensor(e.atoms,channels*3,Init::uninitialized);
       vector_forward_kernel<<<blocks(size_t(e.count)*channels*3),threads>>>(e.count,channels,
         e.center.data(),e.neighbor.data(),c.vector_logits.data(),c.geometry.cutoff.data(),
-        c.source.data(),c.geometry.unit.data(),c.vector_sum.data()); launch_check();
+        c.source.data(),c.geometry.unit.data(),vector_sum.data()); launch_check();
       vector_mix_kernel<<<blocks(c.mixed.size()),threads>>>(e.atoms,channels,false,
-        c.vector_sum.data(),m.t(p+".vector_mix.weight").data(),c.mixed.data()); launch_check();
+        vector_sum.data(),m.t(p+".vector_mix.weight").data(),c.mixed.data()); launch_check();
       vector_norm_kernel<<<blocks(invariants.size()),threads>>>(e.atoms,channels,c.mixed.data(),invariants.data()); launch_check();
     }
   } else c.scalar_sum=Tensor(e.atoms,hidden.cols);
-  c.update_input=concat({norm(c.scalar_sum,m.t(p+".message_norm.weight"),eps),invariants});
-  c.update_pre=linear(c.update_input,m.t(p+".update.0.weight"),m.t(p+".update.0.bias"));
-  c.update_active=activate(c.update_pre,activation);
-  return add(hidden,linear(c.update_active,m.t(p+".update.2.weight"),m.t(p+".update.2.bias")));
+  {
+    Tensor update_input=concat({norm(c.scalar_sum,m.t(p+".message_norm.weight"),eps),invariants});
+    c.update_pre=linear(update_input,m.t(p+".update.0.weight"),m.t(p+".update.0.bias"));
+  }
+  Tensor update_active=activate(c.update_pre,activation);
+  return add(hidden,linear(update_active,m.t(p+".update.2.weight"),m.t(p+".update.2.bias")));
 }
 
 Tensor message_backward(const Model& m,const std::string& p,const Edges& e,

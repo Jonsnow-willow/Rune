@@ -223,9 +223,9 @@ Tensor local_equivariant_backward(const Model& model, const LocalEquivariantCach
 }
 
 struct EquivariantCache {
-  Tensor hidden,direction,harmonics,normalized,mixed,new_direction;
-  Tensor edge_pre,edge_hidden,group_logits,values,direction_logits,scalar_sum;
-  Tensor update_input,update_pre,update_active;
+  Tensor hidden,direction,harmonics,mixed,new_direction;
+  Tensor edge_pre,group_logits,values,direction_logits,scalar_sum;
+  Tensor update_pre;
   EdgeGeometry geometry;
 };
 
@@ -239,7 +239,7 @@ void equivariant_forward(const Model& m,const std::string& p,const Edges& e,
   c.hidden=hidden; c.direction=direction; c.harmonics=harmonics;
   c.new_direction=add(direction,Tensor(direction.rows,direction.cols));
   if(e.count) {
-    c.normalized=norm(hidden,m.t(p+".input_norm.weight"),eps);
+    Tensor normalized=norm(hidden,m.t(p+".input_norm.weight"),eps);
     c.mixed=Tensor(e.atoms,channels*components,Init::uninitialized);
     for(int l=1;l<=maximum;++l) {
       direction_mix_kernel<<<blocks(size_t(e.atoms)*channels*(2*l+1)),threads>>>(e.atoms,channels,
@@ -250,15 +250,16 @@ void equivariant_forward(const Model& m,const std::string& p,const Edges& e,
     probes_kernel<<<blocks(pcenter.size()),threads>>>(e.count,channels,maximum,components,
       e.center.data(),e.neighbor.data(),direction.data(),harmonics.data(),pcenter.data(),pneighbor.data()); launch_check();
     c.geometry=edge_geometry(m,p,e);
-    Tensor center_context=gather(linear(c.normalized,m.t(p+".center_context.weight")),e.center,e.count);
-    Tensor neighbor_context=gather(linear(c.normalized,m.t(p+".neighbor_context.weight")),e.neighbor,e.count);
+    Tensor center_context=gather(linear(normalized,m.t(p+".center_context.weight")),e.center,e.count);
+    Tensor neighbor_context=gather(linear(normalized,m.t(p+".neighbor_context.weight")),e.neighbor,e.count);
     Tensor edge_input=concat({c.geometry.features,center_context,neighbor_context,pcenter,pneighbor});
+    c.geometry.features=Tensor();
     c.edge_pre=linear(edge_input,m.t(p+".edge_mlp.0.weight"),m.t(p+".edge_mlp.0.bias"));
-    c.edge_hidden=activate(c.edge_pre,activation);
-    c.group_logits=linear(c.edge_hidden,m.t(p+".group_gate.weight"),m.t(p+".group_gate.bias"));
-    c.values=linear(c.normalized,m.t(p+".value_projection.weight"));
+    Tensor edge_hidden=activate(c.edge_pre,activation);
+    c.group_logits=linear(edge_hidden,m.t(p+".group_gate.weight"),m.t(p+".group_gate.bias"));
+    c.values=linear(normalized,m.t(p+".value_projection.weight"));
     c.scalar_sum=scalar_aggregate(e,c.group_logits,c.geometry.cutoff,c.values);
-    c.direction_logits=linear(c.edge_hidden,m.t(p+".direction_gates.weight"),m.t(p+".direction_gates.bias"));
+    c.direction_logits=linear(edge_hidden,m.t(p+".direction_gates.weight"),m.t(p+".direction_gates.bias"));
     direction_update_kernel<<<blocks(size_t(e.count)*aw),threads>>>(e.count,channels,maximum,components,
       e.center.data(),e.neighbor.data(),c.mixed.data(),harmonics.data(),c.direction_logits.data(),
       c.geometry.cutoff.data(),c.new_direction.data()); launch_check();
@@ -268,10 +269,12 @@ void equivariant_forward(const Model& m,const std::string& p,const Edges& e,
     invariants_kernel<<<blocks(invariants.size()),threads>>>(e.atoms,channels,maximum,components,
       c.new_direction.data(),invariants.data()); launch_check();
   }
-  c.update_input=concat({norm(c.scalar_sum,m.t(p+".message_norm.weight"),eps),invariants});
-  c.update_pre=linear(c.update_input,m.t(p+".update.0.weight"),m.t(p+".update.0.bias"));
-  c.update_active=activate(c.update_pre,activation);
-  new_hidden=add(hidden,linear(c.update_active,m.t(p+".update.2.weight"),m.t(p+".update.2.bias")));
+  {
+    Tensor update_input=concat({norm(c.scalar_sum,m.t(p+".message_norm.weight"),eps),invariants});
+    c.update_pre=linear(update_input,m.t(p+".update.0.weight"),m.t(p+".update.0.bias"));
+  }
+  Tensor update_active=activate(c.update_pre,activation);
+  new_hidden=add(hidden,linear(update_active,m.t(p+".update.2.weight"),m.t(p+".update.2.bias")));
   new_direction=c.new_direction;
 }
 

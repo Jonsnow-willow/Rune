@@ -7,7 +7,7 @@
 namespace mobius_native {
 
 struct DescriptorCache {
-  Tensor basis, angular_radial, radial_derivative, angular_derivative;
+  Tensor angular_radial, radial_derivative, angular_derivative;
 };
 
 namespace {
@@ -273,14 +273,14 @@ DescriptorState descriptor_forward(const Model& model, const Edges& edges) {
   state.harmonics = Tensor(edges.count, eq_components, Init::uninitialized);
   state.cache = std::make_shared<DescriptorCache>();
   auto& cache = *state.cache;
-  cache.basis = Tensor(edges.count, components, Init::uninitialized);
+  Tensor basis(edges.count, components, Init::uninitialized);
   cache.angular_radial = Tensor(edges.count, na, Init::uninitialized);
   cache.radial_derivative = Tensor(edges.count, nr, Init::uninitialized);
   cache.angular_derivative = Tensor(edges.count, na, Init::uninitialized);
   if (edges.count) {
     basis_kernel<<<blocks(edges.count * components), threads>>>(
         edges.count, components, edges.vectors.data(), model.t("desc.basis_terms").data(),
-        model.t("desc.basis_offsets").data(), cache.basis.data());
+        model.t("desc.basis_offsets").data(), basis.data());
     radial_kernel<<<blocks(edges.count * nr), threads>>>(
         edges.count, nr, model.i("k_max_radial"), model.i("n_types"), qdim,
         model.r("rcut_radial"), edges.center.data(), edges.neighbor.data(), edges.types.data(),
@@ -293,14 +293,14 @@ DescriptorState descriptor_forward(const Model& model, const Edges& edges) {
         cache.angular_radial.data(), cache.angular_derivative.data());
     if (eq_components)
       harmonics_kernel<<<blocks(edges.count * eq_components), threads>>>(
-          edges.count, components, eq_components, cache.basis.data(),
+          edges.count, components, eq_components, basis.data(),
           model.t("desc.orthonormal_scale").data(), state.harmonics.data());
     launch_check();
   }
   if (edges.atoms) {
     moments_kernel<<<blocks(edges.atoms * na * components), threads>>>(
         edges.atoms, na, components, edges.offsets.data(), cache.angular_radial.data(),
-        cache.basis.data(), state.moments.data());
+        basis.data(), state.moments.data());
     invariant_kernel<<<blocks(edges.atoms * na * outputs), threads>>>(
         edges.atoms, na, components, outputs, nr, qdim,
         model.t("desc.invariant_terms").data(), model.t("desc.invariant_offsets").data(),
