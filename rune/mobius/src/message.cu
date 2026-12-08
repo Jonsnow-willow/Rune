@@ -6,54 +6,54 @@
 namespace mobius_native {
 namespace {
 constexpr int threads = 128;
-constexpr double pi = 3.141592653589793238462643383279502884;
+constexpr Real pi = 3.141592653589793238462643383279502884;
 int blocks(size_t n) { return int((n + threads - 1) / threads); }
 
-__device__ double sigmoid(double x) {
-  return x >= 0 ? 1.0 / (1.0 + exp(-x)) : exp(x) / (1.0 + exp(x));
+__device__ Real sigmoid(Real x) {
+  return x >= 0 ? kOne / (kOne + exp(-x)) : exp(x) / (kOne + exp(x));
 }
 
 __global__ void gather_kernel(int count, int width, const int* index,
-                              const double* x, double* y) {
+                              const Real* x, Real* y) {
   size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (k < size_t(count) * width) y[k] = x[size_t(index[k / width]) * width + k % width];
 }
 
 __global__ void scatter_kernel(int count, int width, const int* index,
-                               const double* x, double* y) {
+                               const Real* x, Real* y) {
   size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (k < size_t(count) * width)
     atomicAdd(y + size_t(index[k / width]) * width + k % width, x[k]);
 }
 
 __global__ void geometry_kernel(int count, int basis, int pair, int elements,
-    double rc, const int* center, const int* neighbor, const int* types,
-    const double* vectors, const double* embedding, double* features,
-    double* cutoff, double* unit, double* derivatives, double* cutoff_derivative) {
+    Real rc, const int* center, const int* neighbor, const int* types,
+    const Real* vectors, const Real* embedding, Real* features,
+    Real* cutoff, Real* unit, Real* derivatives, Real* cutoff_derivative) {
   int e = blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= count) return;
-  const double* v = vectors + 3 * e;
-  double r = sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
-  double safe = fmax(r, 1.0e-12);
+  const Real* v = vectors + 3 * e;
+  Real r = sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+  Real safe = fmax(r, Real(kTiny));
   for (int a=0; a<3; ++a) unit[3*e+a] = v[a] / safe;
-  double fc = r < rc ? 0.5 * cos(pi*r/rc) + 0.5 : 0.0;
-  double dfc = r < rc ? -0.5*pi/rc*sin(pi*r/rc) : 0.0;
+  Real fc = r < rc ? kHalf * cos(pi*r/rc) + kHalf : kZero;
+  Real dfc = r < rc ? -kHalf*pi/rc*sin(pi*r/rc) : kZero;
   cutoff[e] = fc;
   cutoff_derivative[e] = dfc;
-  double x = 2.0*(r/rc-1.0)*(r/rc-1.0)-1.0;
-  double dx = 4.0*(r/rc-1.0)/rc;
-  double prev = 1.0, curr = x, dprev = 0.0, dcurr = dx;
+  Real x = kTwo*(r/rc-kOne)*(r/rc-kOne)-kOne;
+  Real dx = kFour*(r/rc-kOne)/rc;
+  Real prev = kOne, curr = x, dprev = kZero, dcurr = dx;
   for (int b=0; b<basis; ++b) {
-    double t, dt;
-    if (b == 0) { t = 1.0; dt = 0.0; }
+    Real t, dt;
+    if (b == 0) { t = kOne; dt = kZero; }
     else if (b == 1) { t = curr; dt = dcurr; }
     else {
-      t = 2.0*x*curr-prev;
-      dt = 2.0*dx*curr+2.0*x*dcurr-dprev;
+      t = kTwo*x*curr-prev;
+      dt = kTwo*dx*curr+kTwo*x*dcurr-dprev;
       prev=curr; curr=t; dprev=dcurr; dcurr=dt;
     }
-    features[size_t(e)*(basis+pair)+b] = 0.5*(t+1.0)*fc;
-    derivatives[size_t(e)*basis+b] = 0.5*(dt*fc+(t+1.0)*dfc);
+    features[size_t(e)*(basis+pair)+b] = kHalf*(t+kOne)*fc;
+    derivatives[size_t(e)*basis+b] = kHalf*(dt*fc+(t+kOne)*dfc);
   }
   int pair_index = types[center[e]]*elements+types[neighbor[e]];
   for (int p=0; p<pair; ++p)
@@ -61,32 +61,32 @@ __global__ void geometry_kernel(int count, int basis, int pair, int elements,
 }
 
 __global__ void geometry_backward_kernel(int count, int basis, int feature_width,
-    const double* vectors, const double* unit, const double* basis_derivative,
-    const double* cutoff_derivative, const double* dfeatures,
-    const double* dcutoff, const double* dunit, double* dvectors) {
+    const Real* vectors, const Real* unit, const Real* basis_derivative,
+    const Real* cutoff_derivative, const Real* dfeatures,
+    const Real* dcutoff, const Real* dunit, Real* dvectors) {
   int e = blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= count) return;
-  double radial = dcutoff[e] * cutoff_derivative[e];
+  Real radial = dcutoff[e] * cutoff_derivative[e];
   for (int b=0; b<basis; ++b)
     radial += dfeatures[size_t(e)*feature_width+b]*basis_derivative[size_t(e)*basis+b];
-  double r2=0.0, dot=0.0;
+  Real r2=kZero, dot=kZero;
   for (int a=0; a<3; ++a) {
     r2 += vectors[3*e+a]*vectors[3*e+a];
     dot += dunit[3*e+a]*unit[3*e+a];
   }
-  double r=sqrt(r2), safe=fmax(r,1.0e-12);
+  Real r=sqrt(r2), safe=fmax(r,Real(kTiny));
   for (int a=0; a<3; ++a) {
     // clamp_min only affects the denominator of r_hat, not |r| in the basis.
-    double angular = dunit[3*e+a]/safe;
-    if (r >= 1.0e-12) angular -= unit[3*e+a]*dot/r;
-    double dr = r > 0.0 ? vectors[3*e+a]/r : 0.0;
+    Real angular = dunit[3*e+a]/safe;
+    if (r >= kTiny) angular -= unit[3*e+a]*dot/r;
+    Real dr = r > kZero ? vectors[3*e+a]/r : kZero;
     dvectors[3*e+a] += radial*dr+angular;
   }
 }
 
 __global__ void scalar_forward_kernel(int count, int width, int groups,
-    const int* center, const int* neighbor, const double* logits,
-    const double* cutoff, const double* values, double* sum) {
+    const int* center, const int* neighbor, const Real* logits,
+    const Real* cutoff, const Real* values, Real* sum) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if (k >= size_t(count)*width) return;
   int e=k/width, c=k%width, g=c/(width/groups);
@@ -95,74 +95,74 @@ __global__ void scalar_forward_kernel(int count, int width, int groups,
 }
 
 __global__ void scalar_backward_kernel(int count, int width, int groups,
-    const int* center, const int* neighbor, const double* logits,
-    const double* cutoff, const double* values, const double* dsum,
-    double* dlogits, double* dcutoff, double* dvalues) {
+    const int* center, const int* neighbor, const Real* logits,
+    const Real* cutoff, const Real* values, const Real* dsum,
+    Real* dlogits, Real* dcutoff, Real* dvalues) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if (k >= size_t(count)*groups) return;
   int e=k/groups, g=k%groups, gw=width/groups;
-  double s=sigmoid(logits[k]), dot=0.0;
+  Real s=sigmoid(logits[k]), dot=kZero;
   for (int c=g*gw; c<(g+1)*gw; ++c) {
-    double grad=dsum[size_t(center[e])*width+c];
+    Real grad=dsum[size_t(center[e])*width+c];
     dot += grad*values[size_t(neighbor[e])*width+c];
     atomicAdd(dvalues+size_t(neighbor[e])*width+c, grad*cutoff[e]*s);
   }
-  dlogits[k]=dot*cutoff[e]*s*(1.0-s);
+  dlogits[k]=dot*cutoff[e]*s*(kOne-s);
   atomicAdd(dcutoff+e,dot*s);
 }
 
 __global__ void vector_forward_kernel(int count, int channels, const int* center,
-    const int* neighbor, const double* logits, const double* cutoff,
-    const double* source, const double* unit, double* sum) {
+    const int* neighbor, const Real* logits, const Real* cutoff,
+    const Real* source, const Real* unit, Real* sum) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if (k >= size_t(count)*channels*3) return;
   int a=k%3, c=(k/3)%channels, e=k/(3*channels);
-  double factor=cutoff[e]*sigmoid(logits[size_t(e)*channels+c])*
+  Real factor=cutoff[e]*sigmoid(logits[size_t(e)*channels+c])*
     source[size_t(neighbor[e])*channels+c];
   atomicAdd(sum+(size_t(center[e])*channels+c)*3+a, factor*unit[3*e+a]);
 }
 
 __global__ void vector_mix_kernel(int atoms, int channels, bool transpose,
-    const double* x, const double* weight, double* y) {
+    const Real* x, const Real* weight, Real* y) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if (k >= size_t(atoms)*channels*3) return;
   int a=k%3, c=(k/3)%channels, i=k/(3*channels);
-  double sum=0;
+  Real sum=0;
   for(int b=0; b<channels; ++b)
     sum += x[(size_t(i)*channels+b)*3+a]*
       weight[transpose ? size_t(b)*channels+c : size_t(c)*channels+b];
   y[k]=sum;
 }
 
-__global__ void vector_norm_kernel(int atoms, int channels, const double* mixed,
-                                  double* invariant) {
+__global__ void vector_norm_kernel(int atoms, int channels, const Real* mixed,
+                                  Real* invariant) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if(k >= size_t(atoms)*channels) return;
-  double sum=0;
+  Real sum=0;
   for(int a=0;a<3;++a) sum+=mixed[3*k+a]*mixed[3*k+a];
   invariant[k]=sum;
 }
 
-__global__ void vector_norm_backward_kernel(size_t count, const double* mixed,
-    const double* dinvariant, double* dmixed) {
+__global__ void vector_norm_backward_kernel(size_t count, const Real* mixed,
+    const Real* dinvariant, Real* dmixed) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
-  if(k<count) dmixed[k]=2.0*mixed[k]*dinvariant[k/3];
+  if(k<count) dmixed[k]=kTwo*mixed[k]*dinvariant[k/3];
 }
 
 __global__ void vector_backward_kernel(int count, int channels, const int* center,
-    const int* neighbor, const double* logits, const double* cutoff,
-    const double* source, const double* unit, const double* dsum,
-    double* dlogits, double* dcutoff, double* dsource, double* dunit) {
+    const int* neighbor, const Real* logits, const Real* cutoff,
+    const Real* source, const Real* unit, const Real* dsum,
+    Real* dlogits, Real* dcutoff, Real* dsource, Real* dunit) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if(k >= size_t(count)*channels) return;
   int e=k/channels, c=k%channels;
-  double s=sigmoid(logits[k]), value=source[size_t(neighbor[e])*channels+c], dot=0;
+  Real s=sigmoid(logits[k]), value=source[size_t(neighbor[e])*channels+c], dot=0;
   for(int a=0;a<3;++a) {
-    double d=dsum[(size_t(center[e])*channels+c)*3+a];
+    Real d=dsum[(size_t(center[e])*channels+c)*3+a];
     dot+=d*unit[3*e+a];
     atomicAdd(dunit+3*e+a, d*cutoff[e]*s*value);
   }
-  dlogits[k]=cutoff[e]*value*dot*s*(1.0-s);
+  dlogits[k]=cutoff[e]*value*dot*s*(kOne-s);
   atomicAdd(dcutoff+e,s*value*dot);
   atomicAdd(dsource+size_t(neighbor[e])*channels+c,cutoff[e]*s*dot);
 }
@@ -240,7 +240,7 @@ Tensor message_forward(const Model& m,const std::string& p,const Edges& e,
     const Tensor& hidden,std::shared_ptr<MessageCache>& state) {
   state=std::make_shared<MessageCache>(); auto& c=*state;
   int channels=m.i("vector_channels"), activation=m.i("activation");
-  double eps=m.r("norm_eps");
+  Real eps=m.r("norm_eps");
   c.hidden=hidden;
   // With no edges the vector invariants are exactly zero; otherwise the norm
   // kernel writes every channel, including zeros for isolated atoms.
@@ -281,7 +281,7 @@ Tensor message_backward(const Model& m,const std::string& p,const Edges& e,
   // is exactly the residual identity (all parameter gradients are irrelevant).
   if(!e.count) return dhidden;
   int channels=m.i("vector_channels"), activation=m.i("activation");
-  double eps=m.r("norm_eps");
+  Real eps=m.r("norm_eps");
   Tensor dpre=activate_backward(c.update_pre,linear_backward(dhidden,m.t(p+".update.2.weight")),activation);
   Tensor dinput=linear_backward(dpre,m.t(p+".update.0.weight"));
   Tensor dsum=norm_backward(c.scalar_sum,slice(dinput,0,dhidden.cols),m.t(p+".message_norm.weight"),eps);

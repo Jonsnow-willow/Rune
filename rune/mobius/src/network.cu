@@ -25,58 +25,65 @@ void same_shape(const Tensor& a, const Tensor& b) {
   if (a.rows != b.rows || a.cols != b.cols)
     throw std::runtime_error("Möbius tensor shape mismatch");
 }
-__global__ void bias_kernel(size_t size, int width, const double* b, double* y) {
+__global__ void bias_kernel(size_t size, int width, const Real* b, Real* y) {
   size_t k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k < size) y[k] += b[k % width];
 }
-__global__ void scale_kernel(size_t size, int width, const double* x, const double* w, double* y) {
+__global__ void scale_kernel(size_t size, int width, const Real* x, const Real* w, Real* y) {
   size_t k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k < size) y[k] = x[k] * w[k % width];
 }
-__global__ void add_kernel(size_t size, const double* a, const double* b, double* y) {
+__global__ void add_kernel(size_t size, const Real* a, const Real* b, Real* y) {
   size_t k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k < size) y[k] = a[k] + b[k];
 }
-__global__ void activation_kernel(size_t size, const double* x, const double* dy,
-                                  int kind, double* y) {
+__global__ void activation_kernel(size_t size, const Real* x, const Real* dy,
+                                  int kind, Real* y) {
   size_t k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= size) return;
-  const double v = x[k];
-  double f, d;
-  if (kind == 0) { f = tanh(v); d = 1.0 - f*f; }
+  const Real v = x[k];
+  Real f, d;
+  if (kind == 0) { f = tanh(v); d = kOne - f*f; }
   else if (kind == 1) {
-    const double s = 1.0 / (1.0 + exp(-v));
-    f = v*s; d = s + v*s*(1.0-s);
+    const Real s = kOne / (kOne + exp(-v));
+    f = v*s; d = s + v*s*(kOne-s);
   } else {
-    const double c = 0.5 * (1.0 + erf(v * 0.7071067811865475244));
-    f = v*c; d = c + v*exp(-0.5*v*v)*0.39894228040143267794;
+    const Real c = kHalf * (kOne + erf(v * Real(0.7071067811865475244)));
+    f = v*c; d = c + v*exp(-kHalf*v*v)*Real(0.39894228040143267794);
   }
   y[k] = dy ? dy[k]*d : f;
 }
 // Each complete warp owns one atom. Inactive channel lanes contribute zero,
 // including widths below 32 and final partial channel groups.
-__device__ __forceinline__ double warp_sum(double value) {
+__device__ __forceinline__ Real warp_sum(Real value) {
+  for (int offset = warp_width / 2; offset; offset /= 2)
+    value += __shfl_down_sync(0xffffffffu, value, offset);
+  return value;
+}
+// The per-atom energy reduction stays double in both builds, so it needs its
+// own shuffle reduction rather than the working-precision one above.
+__device__ __forceinline__ double warp_sum_double(double value) {
   for (int offset = warp_width / 2; offset; offset /= 2)
     value += __shfl_down_sync(0xffffffffu, value, offset);
   return value;
 }
 template <bool backward>
-__global__ void norm_kernel(int rows, int width, const double* x, const double* dy,
-                            const double* weight, double eps, double* y) {
+__global__ void norm_kernel(int rows, int width, const Real* x, const Real* dy,
+                            const Real* weight, Real eps, Real* y) {
   const int row = blockIdx.x * rows_per_block + threadIdx.x / warp_width;
   const int lane = threadIdx.x % warp_width;
   // The decision is uniform within each warp, so all shuffle participants live.
   if (row >= rows) return;
-  double square = 0.0, dot = 0.0;
+  Real square = kZero, dot = kZero;
   for (int c=lane; c<width; c+=warp_width) {
-    const double v = x[row*width+c];
+    const Real v = x[row*width+c];
     square += v*v;
     if (backward) dot += v*weight[c]*dy[row*width+c];
   }
   square = warp_sum(square);
   if (backward) dot = warp_sum(dot);
-  double s = 0.0;
-  if (!lane) s = 1.0/sqrt(square/width+eps);
+  Real s = kZero;
+  if (!lane) s = kOne/sqrt(square/width+eps);
   s = __shfl_sync(0xffffffffu, s, 0);
   if (backward) dot = __shfl_sync(0xffffffffu, dot, 0);
   for (int c=lane; c<width; c+=warp_width) {
@@ -86,48 +93,48 @@ __global__ void norm_kernel(int rows, int width, const double* x, const double* 
 }
 __global__ void copy_columns_kernel(int rows, int width, int src_width, int src_start,
                                     int dst_width, int dst_start,
-                                    const double* src, double* dst) {
+                                    const Real* src, Real* dst) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k < rows*width)
     dst[(k/width)*dst_width+dst_start+k%width] = src[(k/width)*src_width+src_start+k%width];
 }
-__global__ void embed_kernel(int n, int d, const int* types, const double* weight, double* h) {
+__global__ void embed_kernel(int n, int d, const int* types, const Real* weight, Real* h) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k<n*d) h[k] += weight[types[k/d]*d+k%d];
 }
 // The native evaluator always needs dE/dh for conservative forces. Compute it
 // together with E, without materializing normalized h or gathered head weights.
-__global__ void readout_kernel(int n, int d, const int* types, const double* h,
-                               const double* norm_weight, double eps,
-                               const double* w, const double* b, double* e,
-                               double* dh) {
+__global__ void readout_kernel(int n, int d, const int* types, const Real* h,
+                               const Real* norm_weight, Real eps,
+                               const Real* w, const Real* b, Real* e,
+                               Real* dh) {
   const int i = blockIdx.x * rows_per_block + threadIdx.x / warp_width;
   const int lane = threadIdx.x % warp_width;
   if(i>=n) return;
   const int type = types[i];
-  double square = 0.0, dot = 0.0;
+  Real square = kZero, dot = kZero;
   for (int c=lane; c<d; c+=warp_width) {
-    const double value = h[i*d+c];
+    const Real value = h[i*d+c];
     square += value*value;
     dot += value*norm_weight[c]*w[type*d+c];
   }
   square = warp_sum(square);
   dot = warp_sum(dot);
-  double s = 0.0;
-  if (!lane) s = 1.0/sqrt(square/d+eps);
+  Real s = kZero;
+  if (!lane) s = kOne/sqrt(square/d+eps);
   s = __shfl_sync(0xffffffffu, s, 0);
   dot = __shfl_sync(0xffffffffu, dot, 0);
-  double energy = 0.0;
+  double energy = kZero;
   for (int c=lane; c<d; c+=warp_width) {
     const int k = i*d+c;
-    const double value = h[k], gamma = norm_weight[c], head = w[type*d+c];
+    const Real value = h[k], gamma = norm_weight[c], head = w[type*d+c];
     // Preserve the original per-channel multiplication order. Only the
     // channel-sum reduction order changes from the serial reference.
-    energy += (value*s*gamma)*head;
+    energy += double((value*s*gamma)*head);
     dh[k] = s*gamma*head - value*s*s*s*dot/d;
   }
-  energy = warp_sum(energy);
-  if (!lane) e[i] = b[type]+energy;
+  energy = warp_sum_double(energy);
+  if (!lane) e[i] = b[type]+Real(energy);
 }
 Tensor scale(const Tensor& x, const Tensor& w) {
   if(w.size()!=size_t(x.cols)) throw std::runtime_error("Möbius scale dimension mismatch");
@@ -143,9 +150,14 @@ Tensor linear(const Tensor& x, const Tensor& w, const Tensor& b) {
   // beta=0 makes GEMM overwrite every output element.
   Tensor y(x.rows,w.rows,Init::uninitialized);
   if(!y.size()) return y;
-  const double one=1.0, zero=0.0;
+  const Real one=kOne, zero=kZero;
+#ifdef MOBIUS_FP32
+  blas_check(cublasSgemm(handle(),CUBLAS_OP_T,CUBLAS_OP_N,w.rows,x.rows,x.cols,
+                         &one,w.data(),w.cols,x.data(),x.cols,&zero,y.data(),y.cols));
+#else
   blas_check(cublasDgemm(handle(),CUBLAS_OP_T,CUBLAS_OP_N,w.rows,x.rows,x.cols,
                          &one,w.data(),w.cols,x.data(),x.cols,&zero,y.data(),y.cols));
+#endif
   if(b.size()) bias_kernel<<<(y.size()+threads-1)/threads,threads>>>(y.size(),y.cols,b.data(),y.data());
   launch_check(); return y;
 }
@@ -153,9 +165,14 @@ Tensor linear_backward(const Tensor& dy, const Tensor& w) {
   if(dy.cols!=w.rows) throw std::runtime_error("Möbius linear backward dimension mismatch");
   Tensor dx(dy.rows,w.cols,Init::uninitialized);
   if(!dx.size()) return dx;
-  const double one=1.0, zero=0.0;
+  const Real one=kOne, zero=kZero;
+#ifdef MOBIUS_FP32
+  blas_check(cublasSgemm(handle(),CUBLAS_OP_N,CUBLAS_OP_N,w.cols,dy.rows,w.rows,
+                         &one,w.data(),w.cols,dy.data(),dy.cols,&zero,dx.data(),dx.cols));
+#else
   blas_check(cublasDgemm(handle(),CUBLAS_OP_N,CUBLAS_OP_N,w.cols,dy.rows,w.rows,
                          &one,w.data(),w.cols,dy.data(),dy.cols,&zero,dx.data(),dx.cols));
+#endif
   return dx;
 }
 Tensor activate(const Tensor& x, int kind) {
@@ -168,13 +185,13 @@ Tensor activate_backward(const Tensor& x,const Tensor& dy,int kind) {
   if(y.size()) activation_kernel<<<(y.size()+threads-1)/threads,threads>>>(y.size(),x.data(),dy.data(),kind,y.data());
   launch_check(); return y;
 }
-Tensor norm(const Tensor& x,const Tensor& w,double eps) {
+Tensor norm(const Tensor& x,const Tensor& w,Real eps) {
   if(w.size()!=size_t(x.cols) || !x.cols) throw std::runtime_error("Möbius norm dimension mismatch");
   Tensor y(x.rows,x.cols,Init::uninitialized);
   if(x.rows) norm_kernel<false><<<(x.rows+rows_per_block-1)/rows_per_block,threads>>>(x.rows,x.cols,x.data(),nullptr,w.data(),eps,y.data());
   launch_check(); return y;
 }
-Tensor norm_backward(const Tensor& x,const Tensor& dy,const Tensor& w,double eps) {
+Tensor norm_backward(const Tensor& x,const Tensor& dy,const Tensor& w,Real eps) {
   same_shape(x,dy);
   if(w.size()!=size_t(x.cols) || !x.cols) throw std::runtime_error("Möbius norm backward dimension mismatch");
   Tensor y(x.rows,x.cols,Init::uninitialized);

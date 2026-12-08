@@ -98,6 +98,20 @@ if(GPUMD_MOBIUS)
   file(GLOB MOBIUS_SOURCES CONFIGURE_DEPENDS src/force/mobius/*.cu)
   target_sources(gpumd PRIVATE ${MOBIUS_SOURCES})
   target_compile_definitions(gpumd PRIVATE GPUMD_MOBIUS=1)
+  option(GPUMD_MOBIUS_FP32 "Evaluate the RUNE Möbius potential in single precision" OFF)
+  if(GPUMD_MOBIUS_FP32)
+    target_compile_definitions(gpumd PRIVATE MOBIUS_FP32=1)
+  endif()
+endif()
+'''
+    elif 'option(GPUMD_MOBIUS_FP32 ' not in cmake:
+        # A copy installed before this option existed still gains it on
+        # reinstall; the marker keeps repeated installs idempotent.
+        cmake += '''
+# Optional single-precision evaluation of the RUNE Möbius model math.
+option(GPUMD_MOBIUS_FP32 "Evaluate the RUNE Möbius potential in single precision" OFF)
+if(GPUMD_MOBIUS_FP32)
+  target_compile_definitions(gpumd PRIVATE MOBIUS_FP32=1)
 endif()
 '''
     source_files = sorted(native.glob("*.cu")) + sorted(native.glob("*.cuh"))

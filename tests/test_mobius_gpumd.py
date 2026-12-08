@@ -13,6 +13,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,27 @@ from rune.mobius.plugin import load_model, resolve_params
 
 
 MODES = ("local", "local_equivariant", "scalar", "equivariant")
+
+# The FP64 build reproduces the Python reference to round-off. The FP32 build
+# keeps the double reductions into GPUMD's outputs, so only the model math
+# carries single-precision round-off; its tolerances are a priori bounds, not
+# fitted to the observed deltas.
+FP64_TOLERANCES = {"energy": (2.e-9, 2.e-9), "force": (2.e-9, 2.e-9),
+                   "virial": (2.e-9, 2.e-9)}
+FP32_TOLERANCES = {"energy": (1.e-4, 1.e-5), "force": (1.e-4, 1.e-4),
+                   "virial": (1.e-3, 1.e-3)}
+
+
+def write_minimal_gpumd_tree(root):
+    (root / "src/force").mkdir(parents=True)
+    (root / "src/main_gpumd").mkdir()
+    (root / "src/force/force.cu").write_text(
+        '#include "force.cuh"\nconst std::vector<std::string>& tokens;\n'
+        '  if (strcmp(potential_name, "tersoff_1989") == 0) {}\n')
+    (root / "src/force/force.cuh").write_text("class Force { public:\n  Force(void);\n};\n")
+    (root / "src/main_gpumd/run.cu").write_text(
+        'void Run::parse_one_keyword(const std::vector<std::string>& tokens)\n{\n}\n')
+    (root / "CMakeLists.txt").write_text("add_executable(gpumd source.cu)\n")
 
 
 def model_for(mode, **changes):
@@ -92,15 +114,7 @@ class InstallerTests(unittest.TestCase):
     def test_optional_install_is_idempotent(self):
         with tempfile.TemporaryDirectory() as value:
             root = Path(value)
-            (root / "src/force").mkdir(parents=True)
-            (root / "src/main_gpumd").mkdir()
-            (root / "src/force/force.cu").write_text(
-                '#include "force.cuh"\nconst std::vector<std::string>& tokens;\n'
-                '  if (strcmp(potential_name, "tersoff_1989") == 0) {}\n')
-            (root / "src/force/force.cuh").write_text("class Force { public:\n  Force(void);\n};\n")
-            (root / "src/main_gpumd/run.cu").write_text(
-                'void Run::parse_one_keyword(const std::vector<std::string>& tokens)\n{\n}\n')
-            (root / "CMakeLists.txt").write_text("add_executable(gpumd source.cu)\n")
+            write_minimal_gpumd_tree(root)
             install_gpumd(root)
             initial = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
             install_gpumd(root)
@@ -108,11 +122,100 @@ class InstallerTests(unittest.TestCase):
                                        for p in root.rglob("*") if p.is_file()})
             self.assertIn('option(GPUMD_MOBIUS "Build the RUNE Möbius potential" OFF)',
                           (root / "CMakeLists.txt").read_text())
+            self.assertIn('option(GPUMD_MOBIUS_FP32 '
+                          '"Evaluate the RUNE Möbius potential in single precision" OFF)',
+                          (root / "CMakeLists.txt").read_text())
             self.assertIn("check_mobius_heat_current", (root / "src/main_gpumd/run.cu").read_text())
+
+    def test_install_before_the_fp32_option_gains_it_on_reinstall(self):
+        # A copy patched by an installer that predates the option must gain it
+        # exactly once, without duplicating the existing GPUMD_MOBIUS block.
+        with tempfile.TemporaryDirectory() as value:
+            root = Path(value)
+            write_minimal_gpumd_tree(root)
+            install_gpumd(root)
+            cmake = root / "CMakeLists.txt"
+            stripped = re.sub(r"  option\(GPUMD_MOBIUS_FP32 [\s\S]*?  endif\(\)\n", "",
+                              cmake.read_text())
+            self.assertNotIn("GPUMD_MOBIUS_FP32", stripped)
+            cmake.write_text(stripped)
+            install_gpumd(root)
+            self.assertEqual(cmake.read_text().count("option(GPUMD_MOBIUS "), 1)
+            self.assertEqual(cmake.read_text().count("option(GPUMD_MOBIUS_FP32 "), 1)
+            install_gpumd(root)
+            self.assertEqual(cmake.read_text().count("option(GPUMD_MOBIUS_FP32 "), 1)
+
+
+class GPUMDRuns:
+    """Model runs shared by the FP64 and FP32 native GPUMD build tests."""
+
+    def run_model(self, model, atoms, name, steps=1, extra="", expect_failure=False,
+                  velocities=None, time_step=.001, frames=None, edit_model_text=None,
+                  binary=None, tolerances=None, native=None):
+        binary = binary or os.environ["RUNE_GPUMD_BINARY"]
+        tolerances = tolerances or FP64_TOLERANCES
+        with run_directory(name) as path:
+            model_path = export_model(model, path / "mobius.txt")
+            if edit_model_text is not None:
+                original = model_path.read_text()
+                edited = edit_model_text(original)
+                self.assertNotEqual(edited, original)
+                model_path.write_text(edited)
+            # Explicit velocities make the short MD test deterministic (A/fs).
+            atoms = atoms.copy()
+            atoms.set_array("vel", np.zeros((len(atoms), 3)) if velocities is None
+                            else np.asarray(velocities, dtype=float))
+            write(path / "model.xyz", atoms, format="extxyz")
+            (path / "run.in").write_text(
+                f"potential mobius.txt\nensemble nve\ntime_step {time_step}\n" + extra +
+                "dump_xyz 1 native.xyz precision double force potential virial\n"
+                f"run {steps}\n")
+            result = subprocess.run([binary], cwd=path,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, timeout=120)
+            (path / "gpumd.log").write_text(result.stdout)
+            if expect_failure:
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                return result.stdout
+            self.assertEqual(result.returncode, 0, result.stdout[-6000:])
+            lines = (path / "native.xyz").read_text().splitlines()
+            self.assertEqual(len(lines), steps * (len(atoms)+2))
+            errors = dict(energy=0., force=0., virial=0.)
+            for step in range(steps):
+                start = step*(len(atoms)+2)+2
+                data = np.array([[float(v) for v in line.split()[1:]]
+                                 for line in lines[start:start+len(atoms)]])
+                frame = atoms.copy()
+                frame.positions = data[:, :3]
+                if frames is not None:
+                    frames.append(frame)
+                reference = model(exact_batch(frame, model.params))
+                expected_e = reference["energies"].detach().numpy().reshape(-1)
+                expected_f = reference["forces"].detach().numpy()
+                expected_v = reference["virial"].detach().numpy().reshape(3,3).T
+                actual_e, actual_f = data[:,6], data[:,3:6]
+                actual_v = data[:,7:16].sum(axis=0).reshape(3,3)
+                if native is not None:
+                    native.update(energy=actual_e, force=actual_f, virial=actual_v)
+                for key, actual, expected in (("energy",actual_e,expected_e),
+                                               ("force",actual_f,expected_f),
+                                               ("virial",actual_v,expected_v)):
+                    errors[key] = max(errors[key], float(np.max(np.abs(actual-expected))))
+                    rtol, atol = tolerances[key]
+                    np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol,
+                                               err_msg=f"{name} {key} step {step}")
+            (path / "errors.json").write_text(json.dumps(errors, indent=2)+"\n")
+            return errors
+
+    @staticmethod
+    def small_atoms():
+        return Atoms("FeCFeC", scaled_positions=[[.10,.13,.22],[.82,.21,.37],
+                      [.30,.75,.19],[.68,.63,.81]],
+                     cell=[[4.1,.1,.2],[.0,4.3,.1],[.1,.0,4.5]], pbc=True)
 
 
 @unittest.skipUnless(os.environ.get("RUNE_GPUMD_BINARY"), "RUNE_GPUMD_BINARY is not configured")
-class NativeGPUMDTests(unittest.TestCase):
+class NativeGPUMDTests(GPUMDRuns, unittest.TestCase):
     def test_cached_neighbor_rebuilds_and_geometry_frames(self):
         # Direct frames cover cell/PBC/type changes that fixed-cell NVE cannot.
         source = Path(os.environ["RUNE_GPUMD_BINARY"]).resolve().parent
@@ -144,64 +247,6 @@ class NativeGPUMDTests(unittest.TestCase):
                                    timeout=180)
             (path / "check.log").write_text(check.stdout)
             self.assertEqual(check.returncode, 0, check.stdout)
-
-    def run_model(self, model, atoms, name, steps=1, extra="", expect_failure=False,
-                  velocities=None, time_step=.001, frames=None, edit_model_text=None):
-        with run_directory(name) as path:
-            model_path = export_model(model, path / "mobius.txt")
-            if edit_model_text is not None:
-                original = model_path.read_text()
-                edited = edit_model_text(original)
-                self.assertNotEqual(edited, original)
-                model_path.write_text(edited)
-            # Explicit velocities make the short MD test deterministic (A/fs).
-            atoms = atoms.copy()
-            atoms.set_array("vel", np.zeros((len(atoms), 3)) if velocities is None
-                            else np.asarray(velocities, dtype=float))
-            write(path / "model.xyz", atoms, format="extxyz")
-            (path / "run.in").write_text(
-                f"potential mobius.txt\nensemble nve\ntime_step {time_step}\n" + extra +
-                "dump_xyz 1 native.xyz precision double force potential virial\n"
-                f"run {steps}\n")
-            result = subprocess.run([os.environ["RUNE_GPUMD_BINARY"]], cwd=path,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, timeout=120)
-            (path / "gpumd.log").write_text(result.stdout)
-            if expect_failure:
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                return result.stdout
-            self.assertEqual(result.returncode, 0, result.stdout[-6000:])
-            lines = (path / "native.xyz").read_text().splitlines()
-            self.assertEqual(len(lines), steps * (len(atoms)+2))
-            errors = dict(energy=0., force=0., virial=0.)
-            for step in range(steps):
-                start = step*(len(atoms)+2)+2
-                data = np.array([[float(v) for v in line.split()[1:]]
-                                 for line in lines[start:start+len(atoms)]])
-                frame = atoms.copy()
-                frame.positions = data[:, :3]
-                if frames is not None:
-                    frames.append(frame)
-                reference = model(exact_batch(frame, model.params))
-                expected_e = reference["energies"].detach().numpy().reshape(-1)
-                expected_f = reference["forces"].detach().numpy()
-                expected_v = reference["virial"].detach().numpy().reshape(3,3).T
-                actual_e, actual_f = data[:,6], data[:,3:6]
-                actual_v = data[:,7:16].sum(axis=0).reshape(3,3)
-                for key, actual, expected in (("energy",actual_e,expected_e),
-                                               ("force",actual_f,expected_f),
-                                               ("virial",actual_v,expected_v)):
-                    errors[key] = max(errors[key], float(np.max(np.abs(actual-expected))))
-                    np.testing.assert_allclose(actual, expected, rtol=2.e-9, atol=2.e-9,
-                                               err_msg=f"{name} {key} step {step}")
-            (path / "errors.json").write_text(json.dumps(errors, indent=2)+"\n")
-            return errors
-
-    @staticmethod
-    def small_atoms():
-        return Atoms("FeCFeC", scaled_positions=[[.10,.13,.22],[.82,.21,.37],
-                      [.30,.75,.19],[.68,.63,.81]],
-                     cell=[[4.1,.1,.2],[.0,4.3,.1],[.1,.0,4.5]], pbc=True)
 
     def test_four_modes_triclinic_periodic_images(self):
         for mode in MODES:
@@ -381,6 +426,47 @@ class NativeGPUMDTests(unittest.TestCase):
             for start in range(2,len(lines),6):
                 values=np.array([[float(v) for v in line.split()[1:]] for line in lines[start:start+4]])
                 self.assertTrue(np.isfinite(values).all())
+
+
+@unittest.skipUnless(os.environ.get("RUNE_GPUMD_BINARY") and os.environ.get("RUNE_GPUMD_FP32_BINARY"),
+                     "RUNE_GPUMD_BINARY and RUNE_GPUMD_FP32_BINARY are both required")
+class NativeGPUMDFP32Tests(GPUMDRuns, unittest.TestCase):
+    """A second GPUMD build of the same copy, configured with -DGPUMD_MOBIUS_FP32=ON.
+
+    The harness does not configure or build GPUMD; point both variables at
+    executables built from one installed copy, one per precision.
+    """
+
+    def test_four_modes_match_reference_within_single_precision(self):
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                self.run_model(model_for(mode), self.small_atoms(), mode+"-fp32",
+                               binary=os.environ["RUNE_GPUMD_FP32_BINARY"],
+                               tolerances=FP32_TOLERANCES)
+
+    def test_single_precision_build_differs_from_fp64_build(self):
+        # A missing or ignored flag produces a bitwise-identical FP64 run, which
+        # the reference tolerance alone cannot distinguish from a real FP32 run.
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                model = model_for(mode)
+                fp64, fp32 = {}, {}
+                self.run_model(model, self.small_atoms(), mode+"-compare-fp64", native=fp64)
+                self.run_model(model, self.small_atoms(), mode+"-compare-fp32",
+                               binary=os.environ["RUNE_GPUMD_FP32_BINARY"],
+                               tolerances=FP32_TOLERANCES, native=fp32)
+                for key, (rtol, atol) in FP32_TOLERANCES.items():
+                    delta = float(np.max(np.abs(fp32[key]-fp64[key])))
+                    self.assertGreater(delta, 0.,
+                        f"{mode} {key}: the FP32 build is bitwise identical to FP64")
+                    np.testing.assert_allclose(fp32[key], fp64[key], rtol=rtol, atol=atol,
+                                               err_msg=f"{mode} {key} FP32 build vs FP64 build")
+
+    def test_angular_cutoff_above_radial_and_zbl_in_single_precision(self):
+        model = model_for("equivariant", rcut_radial=3., rcut_angular=4.2,
+                          zbl=[.8, 2.8], equivariant_l_max=2)
+        self.run_model(model, self.small_atoms(), "fp32-angular-zbl",
+                       binary=os.environ["RUNE_GPUMD_FP32_BINARY"], tolerances=FP32_TOLERANCES)
 
 
 if __name__ == "__main__":

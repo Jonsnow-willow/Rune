@@ -76,6 +76,34 @@ cmake --build runs/GPUMD/build-mobius --target gpumd -j 4
 Architecture `80` selects the A100; select the architecture of your GPU.
 With `GPUMD_MOBIUS` disabled, the native evaluator is not compiled.
 
+### Single-precision evaluation
+
+The evaluator defaults to FP64. Add `-DGPUMD_MOBIUS_FP32=ON` to the CMake
+configure step to evaluate the model math in single precision, which is several
+times faster on GPUs whose FP32 throughput far exceeds FP64:
+
+```bash
+cmake -S runs/GPUMD -B runs/GPUMD/build-mobius-fp32 \
+  -DGPUMD_MOBIUS=ON -DGPUMD_MOBIUS_FP32=ON -DCMAKE_CUDA_ARCHITECTURES=80
+cmake --build runs/GPUMD/build-mobius-fp32 --target gpumd -j 4
+```
+
+The option is a compile-time switch, so FP64 and FP32 come from separate build
+directories; the `makefile_mobius` route stays FP64. The startup line reports
+the selected precision (`Möbius native CUDA: ... (single precision).` or
+`... (double precision).`). What stays double in both builds:
+
+- model-file parsing and tensor loading;
+- position handling, edge geometry and neighbor construction;
+- the ZBL per-edge arithmetic;
+- the reductions into GPUMD's double outputs. Per-edge force and virial
+  contributions are computed in the working precision and widened before
+  accumulation, and the per-atom energy reduction accumulates in double.
+
+Energies, forces and virials therefore differ from the FP64 build at FP32
+round-off level; a trained model on 128 Si atoms agrees to about 2e-8 relative
+in energy, 4e-6 eV/Å in forces and 7e-6 eV in virial.
+
 ## Run a simulation
 
 Prepare your GPUMD structure and `run.in` alongside the exported potential.
