@@ -126,6 +126,12 @@ use the standard `nep.txt` path and do not require the Möbius adapter. Native
 inference does not require Python or PyTorch. The exporter creates the output
 directory automatically.
 
+The adapter evaluates in FP64 by default. Configure the CMake build with
+`-DGPUMD_MOBIUS=ON -DGPUMD_MOBIUS_FP32=ON` to evaluate the model math in single
+precision on hardware whose FP32 rate is much higher; model-file parsing,
+positions, edge geometry, the ZBL per-edge arithmetic and the reductions into
+GPUMD's double outputs stay double in both builds.
+
 ## Authors:
 
 | Name                  | contact                           |

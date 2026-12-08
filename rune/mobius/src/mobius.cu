@@ -65,9 +65,12 @@ Model read_model(const char* path) {
       size *= dimension;
       if (axis == rank-1) cols = dimension; else rows *= dimension;
     }
-    std::vector<double> values(size);
-    for (double& value : values)
+    std::vector<double> parsed(size);
+    for (double& value : parsed)
       require(bool(in >> value) && std::isfinite(value), "missing or nonfinite tensor values");
+    // Parse in double and narrow once at load: the file stays the source of
+    // truth and every later read sees the working precision.
+    std::vector<Real> values(parsed.begin(), parsed.end());
     Tensor tensor(rows, cols, Init::uninitialized);
     tensor.values.assign(values);
     require(model.tensors.emplace(key, tensor).second, "duplicate tensor name");
@@ -160,7 +163,7 @@ Model read_model(const char* path) {
 
 __device__ void record_edge(int i, int j, double x, double y, double z, double rc2,
                            bool writing, const int* offsets, int& count,
-                           int* centers, int* neighbors, double* vectors, int* invalid) {
+                           int* centers, int* neighbors, Real* vectors, int* invalid) {
   const double r2 = x*x + y*y + z*z;
   if (r2 >= rc2) return;
   if (r2 < 1.e-24) { atomicExch(invalid, 1); return; }
@@ -180,7 +183,7 @@ __device__ void record_edge(int i, int j, double x, double y, double z, double r
 __global__ void small_edges(Box box, int n, const double* position, double cutoff,
                             int ax, int ay, int az, bool writing, int* counts,
                             const int* offsets, int* centers, int* neighbors,
-                            double* vectors, int* invalid) {
+                            Real* vectors, int* invalid) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   int count = 0;
@@ -214,7 +217,7 @@ __global__ void large_edges(Box box, int n, const double* position, double cutof
                             int nx, int ny, int nz, const int* cell_counts,
                             const int* cell_sum, const int* contents, bool writing,
                             int* counts, const int* offsets, int* centers,
-                            int* neighbors, double* vectors, int* invalid) {
+                            int* neighbors, Real* vectors, int* invalid) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   int cx, cy, cz, cell;
@@ -262,7 +265,7 @@ __global__ void check_displacement(Box box, int n, const double* position,
 __global__ void active_edges(Box box, int n, const double* position, double cutoff,
                              const int* candidate_offsets, const int* candidate_neighbors,
                              bool writing, int* counts, const int* offsets,
-                             int* centers, int* neighbors, double* vectors, int* invalid) {
+                             int* centers, int* neighbors, Real* vectors, int* invalid) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   int count = 0;
@@ -291,7 +294,7 @@ __global__ void wrap_positions(Box box, int n, const double* positions, double* 
   wrapped[n+i]=box.cpu_h[3]*sx+box.cpu_h[4]*sy+box.cpu_h[5]*sz;
   wrapped[2*n+i]=box.cpu_h[6]*sx+box.cpu_h[7]*sy+box.cpu_h[8]*sz;
 }
-__global__ void validate_neighbor_counts(int n, const int* offsets, const double* vectors,
+__global__ void validate_neighbor_counts(int n, const int* offsets, const Real* vectors,
                                         double radial2, double angular2, int radial_max,
                                         int angular_max, int* invalid) {
   const int i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -319,8 +322,14 @@ Mobius::Mobius(const char* model_path, int number_of_atoms) : model_(read_model(
   rebuild_.resize(1, mobius_native::Init::uninitialized);
   const int mode = model_.i("message_mode");
   const char* mode_name = mode == 2 ? "local equivariant" : (mode == 1 ? "equivariant" : "scalar/local");
-  printf("Möbius native CUDA: %zu elements, %d message layers, mode %s (double precision).\n",
-         model_.elements.size(), model_.i("message_layers"), mode_name);
+  printf("Möbius native CUDA: %zu elements, %d message layers, mode %s (%s precision).\n",
+         model_.elements.size(), model_.i("message_layers"), mode_name,
+#ifdef MOBIUS_FP32
+         "single"
+#else
+         "double"
+#endif
+  );
 }
 
 mobius_native::Edges Mobius::make_edges(Box& box, const GPU_Vector<int>& types,

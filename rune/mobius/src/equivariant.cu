@@ -9,38 +9,38 @@ constexpr int threads=128;
 int blocks(size_t n) { return int((n+threads-1)/threads); }
 
 __global__ void encoder_kernel(int atoms,int radial,int channels,int source_m,
-    int target_m,int order,const double* source,const double* scale,
-    const double* weight,double* target) {
+    int target_m,int order,const Real* source,const Real* scale,
+    const Real* weight,Real* target) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   int width=2*order+1, start=order*order-1;
   if(k>=size_t(atoms)*channels*width) return;
   int angular=k%width+start,c=(k/width)%channels,i=k/(width*channels);
-  double sum=0;
+  Real sum=0;
   for(int n=0;n<radial;++n)
     sum+=source[(size_t(i)*radial+n)*source_m+angular]*weight[size_t(c)*radial+n];
   target[(size_t(i)*channels+c)*target_m+angular]=sum*scale[angular];
 }
 
 __global__ void encoder_backward_kernel(int atoms,int radial,int channels,int source_m,
-    int target_m,int order,const double* dtarget,const double* scale,
-    const double* weight,double* dsource) {
+    int target_m,int order,const Real* dtarget,const Real* scale,
+    const Real* weight,Real* dsource) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   int width=2*order+1,start=order*order-1;
   if(k>=size_t(atoms)*radial*width) return;
   int angular=k%width+start,n=(k/width)%radial,i=k/(width*radial);
-  double sum=0;
+  Real sum=0;
   for(int c=0;c<channels;++c)
     sum+=dtarget[(size_t(i)*channels+c)*target_m+angular]*weight[size_t(c)*radial+n];
   dsource[(size_t(i)*radial+n)*source_m+angular]=sum*scale[angular];
 }
 
 __global__ void direction_mix_kernel(int atoms,int channels,int components,int order,
-    bool transpose,const double* source,const double* weight,double* target) {
+    bool transpose,const Real* source,const Real* weight,Real* target) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   int width=2*order+1,start=order*order-1;
   if(k>=size_t(atoms)*channels*width) return;
   int angular=k%width+start,c=(k/width)%channels,i=k/(width*channels);
-  double sum=0;
+  Real sum=0;
   for(int b=0;b<channels;++b)
     sum+=source[(size_t(i)*channels+b)*components+angular]*
       weight[transpose?size_t(b)*channels+c:size_t(c)*channels+b];
@@ -48,93 +48,93 @@ __global__ void direction_mix_kernel(int atoms,int channels,int components,int o
 }
 
 __global__ void probes_kernel(int count,int channels,int maximum,int components,
-    const int* center,const int* neighbor,const double* direction,const double* harmonics,
-    double* pcenter,double* pneighbor) {
+    const int* center,const int* neighbor,const Real* direction,const Real* harmonics,
+    Real* pcenter,Real* pneighbor) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if(k>=size_t(count)*maximum*channels) return;
   int c=k%channels,l=(k/channels)%maximum+1,e=k/(maximum*channels);
-  double pc=0,pn=0;
+  Real pc=0,pn=0;
   for(int a=l*l-1;a<(l+1)*(l+1)-1;++a) {
-    double y=harmonics[size_t(e)*components+a];
+    Real y=harmonics[size_t(e)*components+a];
     pc+=direction[(size_t(center[e])*channels+c)*components+a]*y;
     pn+=direction[(size_t(neighbor[e])*channels+c)*components+a]*y;
   }
-  pcenter[k]=pc; pneighbor[k]=(l%2?-1.0:1.0)*pn;
+  pcenter[k]=pc; pneighbor[k]=(l%2?-kOne:kOne)*pn;
 }
 
 __global__ void direction_update_kernel(int count,int channels,int maximum,int components,
-    const int* center,const int* neighbor,const double* mixed,const double* harmonics,
-    const double* logits,const double* cutoff,double* target) {
+    const int* center,const int* neighbor,const Real* mixed,const Real* harmonics,
+    const Real* logits,const Real* cutoff,Real* target) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if(k>=size_t(count)*maximum*channels) return;
   int c=k%channels,l=(k/channels)%maximum+1,e=k/(maximum*channels);
   int angular_width=maximum*channels,offset=(l-1)*channels+c;
-  double a=tanh(logits[size_t(e)*2*angular_width+offset]);
-  double b=tanh(logits[size_t(e)*2*angular_width+angular_width+offset]);
+  Real a=tanh(logits[size_t(e)*2*angular_width+offset]);
+  Real b=tanh(logits[size_t(e)*2*angular_width+angular_width+offset]);
   for(int m=l*l-1;m<(l+1)*(l+1)-1;++m) {
-    double message=cutoff[e]*(a*mixed[(size_t(neighbor[e])*channels+c)*components+m]
+    Real message=cutoff[e]*(a*mixed[(size_t(neighbor[e])*channels+c)*components+m]
       +b*harmonics[size_t(e)*components+m]);
     atomicAdd(target+(size_t(center[e])*channels+c)*components+m,message);
   }
 }
 
 __global__ void invariants_kernel(int atoms,int channels,int maximum,int components,
-    const double* direction,double* invariants) {
+    const Real* direction,Real* invariants) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if(k>=size_t(atoms)*maximum*channels) return;
   int c=k%channels,l=(k/channels)%maximum+1,i=k/(maximum*channels);
-  double sum=0;
+  Real sum=0;
   for(int m=l*l-1;m<(l+1)*(l+1)-1;++m) {
-    double v=direction[(size_t(i)*channels+c)*components+m]; sum+=v*v;
+    Real v=direction[(size_t(i)*channels+c)*components+m]; sum+=v*v;
   }
   invariants[k]=sum;
 }
 
 template <bool Accumulate>
 __global__ void invariants_backward_kernel(int atoms,int channels,int maximum,int components,
-    const double* direction,const double* dinvariants,const double* downstream,double* result) {
+    const Real* direction,const Real* dinvariants,const Real* downstream,Real* result) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if(k>=size_t(atoms)*maximum*channels) return;
   int c=k%channels,l=(k/channels)%maximum+1,i=k/(maximum*channels);
   for(int m=l*l-1;m<(l+1)*(l+1)-1;++m) {
     size_t index=(size_t(i)*channels+c)*components+m;
     if (Accumulate)
-      result[index]=downstream[index]+2.0*direction[index]*dinvariants[k];
+      result[index]=downstream[index]+kTwo*direction[index]*dinvariants[k];
     else
-      result[index]=2.0*direction[index]*dinvariants[k];
+      result[index]=kTwo*direction[index]*dinvariants[k];
   }
 }
 
 __global__ void direction_update_backward_kernel(int count,int channels,int maximum,
-    int components,const int* center,const int* neighbor,const double* mixed,
-    const double* harmonics,const double* logits,const double* cutoff,const double* dtarget,
-    double* dmixed,double* dharmonics,double* dlogits,double* dcutoff) {
+    int components,const int* center,const int* neighbor,const Real* mixed,
+    const Real* harmonics,const Real* logits,const Real* cutoff,const Real* dtarget,
+    Real* dmixed,Real* dharmonics,Real* dlogits,Real* dcutoff) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if(k>=size_t(count)*maximum*channels) return;
   int c=k%channels,l=(k/channels)%maximum+1,e=k/(maximum*channels);
   int aw=maximum*channels,offset=(l-1)*channels+c;
   size_t ia=size_t(e)*2*aw+offset,ib=ia+aw;
-  double a=tanh(logits[ia]),b=tanh(logits[ib]),da=0,db=0;
+  Real a=tanh(logits[ia]),b=tanh(logits[ib]),da=0,db=0;
   for(int m=l*l-1;m<(l+1)*(l+1)-1;++m) {
     size_t node=(size_t(neighbor[e])*channels+c)*components+m;
     size_t edge=size_t(e)*components+m;
-    double grad=dtarget[(size_t(center[e])*channels+c)*components+m];
+    Real grad=dtarget[(size_t(center[e])*channels+c)*components+m];
     da+=grad*mixed[node]; db+=grad*harmonics[edge];
     atomicAdd(dmixed+node,cutoff[e]*a*grad);
     atomicAdd(dharmonics+edge,cutoff[e]*b*grad);
   }
-  dlogits[ia]=cutoff[e]*da*(1.0-a*a);
-  dlogits[ib]=cutoff[e]*db*(1.0-b*b);
+  dlogits[ia]=cutoff[e]*da*(kOne-a*a);
+  dlogits[ib]=cutoff[e]*db*(kOne-b*b);
   atomicAdd(dcutoff+e,a*da+b*db);
 }
 
 __global__ void probes_backward_kernel(int count,int channels,int maximum,int components,
-    const int* center,const int* neighbor,const double* direction,const double* harmonics,
-    const double* dpcenter,const double* dpneighbor,double* ddirection,double* dharmonics) {
+    const int* center,const int* neighbor,const Real* direction,const Real* harmonics,
+    const Real* dpcenter,const Real* dpneighbor,Real* ddirection,Real* dharmonics) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if(k>=size_t(count)*maximum*channels) return;
   int c=k%channels,l=(k/channels)%maximum+1,e=k/(maximum*channels);
-  double dc=dpcenter[k],dn=dpneighbor[k]*(l%2?-1.0:1.0);
+  Real dc=dpcenter[k],dn=dpneighbor[k]*(l%2?-kOne:kOne);
   for(int m=l*l-1;m<(l+1)*(l+1)-1;++m) {
     size_t ic=(size_t(center[e])*channels+c)*components+m;
     size_t in=(size_t(neighbor[e])*channels+c)*components+m;
@@ -235,7 +235,7 @@ void equivariant_forward(const Model& m,const std::string& p,const Edges& e,
   state=std::make_shared<EquivariantCache>(); auto& c=*state;
   int channels=m.i("equivariant_channels"),maximum=m.i("equivariant_l_max");
   int components=maximum*(maximum+2),aw=maximum*channels,activation=m.i("activation");
-  double eps=m.r("norm_eps");
+  Real eps=m.r("norm_eps");
   c.hidden=hidden; c.direction=direction; c.harmonics=harmonics;
   c.new_direction=add(direction,Tensor(direction.rows,direction.cols));
   if(e.count) {
@@ -284,7 +284,7 @@ void equivariant_backward(const Model& m,const std::string& p,const Edges& e,
   int channels=m.i("equivariant_channels"),maximum=m.i("equivariant_l_max");
   int components=maximum*(maximum+2),aw=maximum*channels,activation=m.i("activation");
   int md=m.i("message_dim"),base=m.i("message_basis_size")+m.i("pair_dim");
-  double eps=m.r("norm_eps");
+  Real eps=m.r("norm_eps");
   Tensor dpre=activate_backward(c.update_pre,linear_backward(dhidden,m.t(p+".update.2.weight")),activation);
   Tensor dinput=linear_backward(dpre,m.t(p+".update.0.weight"));
   Tensor dinvariants=slice(dinput,dhidden.cols,aw);
