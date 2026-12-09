@@ -17,7 +17,7 @@ import torch
 from .descriptor import Q123_TERMS, Q233_TERMS, Q134_TERMS, _complex_power_terms
 
 
-_MESSAGE_MODES = {"scalar": 0, "equivariant": 1, "local_equivariant": 2, "europe": 3}
+_MESSAGE_MODES = {"scalar": 0, "equivariant": 1, "local_equivariant": 2}
 
 
 def _basis_terms(angular):
@@ -134,9 +134,10 @@ def export_model(model, path):
         path = path.with_name(path.name.replace("model_", "mobius_", 1) + ".txt")
     ints, reals, tensors = export_data(model)
     path.parent.mkdir(parents=True, exist_ok=True)
+    schema = 2 if model.uses_shared_equivariant_messages else 1
     with path.open("w", encoding="utf-8", newline="\n") as handle:
         handle.write(f"mobius1 {model.n_elements} {' '.join(model.elements)}\n")
-        handle.write("schema 1\n")
+        handle.write(f"schema {schema}\n")
         handle.write(f"ints {len(ints)}\n")
         for name, value in ints.items():
             handle.write(f"{name} {value}\n")

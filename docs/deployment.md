@@ -39,9 +39,10 @@ the input and output paths:
 
 The same API accepts a full Möbius training checkpoint, including one from
 your own fine-tuning run. Export preserves the model values. For Europe,
-reinstall the adapter from this branch and rebuild GPUMD. Its `mobius1`
-reader accepts Europe (mode 3) alongside the earlier formats for Local/MP
-(mode 0), EQ (mode 1) and Local EQ (mode 2).
+reinstall the adapter from this branch and rebuild GPUMD. The three native
+message modes are scalar (0), equivariant (1) and local equivariant (2).
+Europe uses schema 2 with equivariant mode. Historical EQ uses schema 1
+with the same mode. Earth, Mars and Moon still export with schema 1.
 
 ## Compile GPUMD with Möbius
 

@@ -24,7 +24,7 @@ def interaction_mode(state_l_max: int, message_layers: int) -> str:
     """Select the interaction graph for the two-axis architecture."""
     if state_l_max == 0:
         return "scalar"
-    return "europe" if message_layers else "local_equivariant"
+    return "equivariant" if message_layers else "local_equivariant"
 
 
 def _accumulate_direct_edge_derivatives(
@@ -129,6 +129,7 @@ class Mobius(nn.Module):
             raise ValueError("Equivariant messages require positive layers and channels.")
         if self.message_mode == "local_equivariant" and self.message_layers != 0:
             raise ValueError("local_equivariant message_mode requires message_layers = 0.")
+        self.uses_shared_equivariant_messages = uses_axes and self.message_mode == "equivariant"
         self.uses_angular_state = self.message_mode != "scalar"
         if self.uses_angular_state:
             if self.equivariant_channels < 1:
@@ -243,7 +244,7 @@ class Mobius(nn.Module):
             self.direction_encoder = DirectionEncoder(
                 self.n_desc_angular, self.equivariant_channels, self.equivariant_l_max
             )
-        if self.message_mode == "europe":
+        if self.uses_shared_equivariant_messages:
             self.message_blocks = nn.ModuleList(
                 EuropeBlock(
                     **message_params,
@@ -266,7 +267,7 @@ class Mobius(nn.Module):
                 MessageBlock(**message_params, vector_channels=self.vector_channels)
                 for _ in range(self.message_layers)
             )
-        if self.message_mode in ("local_equivariant", "europe"):
+        if self.message_mode == "local_equivariant" or self.uses_shared_equivariant_messages:
             self.local_equivariant_update = LocalEquivariantUpdate(
                 hidden_dim=self.hidden_dim,
                 message_dim=self.message_dim,
@@ -297,7 +298,7 @@ class Mobius(nn.Module):
         self, *, angular_state: bool = True, messages: bool = True
     ) -> Mobius:
         """Copy Europe's enabled subgraph and its trained parameters and buffers."""
-        if self.message_mode != "europe":
+        if not self.uses_shared_equivariant_messages:
             raise ValueError("restrict_europe requires a full two-axis Europe model.")
         params = dict(self.params)
         if not angular_state:
@@ -334,7 +335,7 @@ class Mobius(nn.Module):
             direction = self.direction_encoder(
                 angular.normalized_moments(moments, self.equivariant_l_max)
             )
-            if self.message_mode in ("local_equivariant", "europe"):
+            if self.message_mode == "local_equivariant" or self.uses_shared_equivariant_messages:
                 hidden = self.local_equivariant_update(hidden, direction)
                 if not self.message_layers:
                     return hidden

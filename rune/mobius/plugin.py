@@ -58,7 +58,7 @@ def _resolve_axes(values: dict, resolved: dict) -> str:
     old_order = values.get("equivariant_l_max")
     default_order = old_order
     if default_order is None:
-        default_order = resolved["l_max"] if requested_mode in ("local_equivariant", "europe") else 0
+        default_order = resolved["l_max"] if requested_mode in ("local_equivariant", "equivariant") else 0
     order = values.get("state_l_max", default_order)
     if type(order) is not int or not 0 <= order <= min(resolved["l_max"], 8):
         raise ValueError("state_l_max must be an integer in 0..min(l_max, 8).")
@@ -84,10 +84,7 @@ def _resolve_axes(values: dict, resolved: dict) -> str:
 
 def resolve_params(values: dict) -> dict:
     resolved = _resolve_descriptor_config(values, extra_defaults=_DEFAULTS)
-    uses_axes = (
-        "state_l_max" in values or "angular_channels" in values
-        or resolved["message_mode"] == "europe"
-    )
+    uses_axes = "state_l_max" in values or "angular_channels" in values
     if not uses_axes:
         # Preserve the resolved parameter identity used by full-state resume.
         resolved.pop("state_l_max")

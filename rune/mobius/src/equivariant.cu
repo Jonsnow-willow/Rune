@@ -260,7 +260,7 @@ void equivariant_forward(const Model& m,const std::string& p,const Edges& e,
   int channels=m.i("equivariant_channels"),maximum=m.i("equivariant_l_max");
   int components=maximum*(maximum+2),aw=maximum*channels,activation=m.i("activation");
   double eps=m.r("norm_eps");
-  const bool europe=m.i("message_mode")==3;
+  const bool europe=m.uses_composed_eq();
   const double* l1_scale=europe ? m.t("desc.orthonormal_scale").data() : nullptr;
   c.hidden=hidden; c.direction=direction; c.harmonics=harmonics;
   c.new_direction=add(direction,Tensor(direction.rows,direction.cols));
@@ -326,7 +326,7 @@ void equivariant_backward(const Model& m,const std::string& p,const Edges& e,
   int channels=m.i("equivariant_channels"),maximum=m.i("equivariant_l_max");
   int components=maximum*(maximum+2),aw=maximum*channels,activation=m.i("activation");
   int md=m.i("message_dim"),base=m.i("message_basis_size")+m.i("pair_dim");
-  const bool europe=m.i("message_mode")==3;
+  const bool europe=m.uses_composed_eq();
   const double* l1_scale=europe ? m.t("desc.orthonormal_scale").data() : nullptr;
   double eps=m.r("norm_eps");
   Tensor dpre=activate_backward(c.update_pre,linear_backward(dhidden,m.t(p+".update.2.weight")),activation);

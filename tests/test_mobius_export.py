@@ -28,7 +28,8 @@ def _read_export(path):
     assert next(words) == "mobius1"
     count = int(next(words))
     elements = [next(words) for _ in range(count)]
-    assert next(words) == "schema" and next(words) == "1"
+    assert next(words) == "schema"
+    schema = int(next(words))
     groups = []
     for name, convert in (("ints", int), ("reals", float)):
         assert next(words) == name
@@ -45,39 +46,59 @@ def _read_export(path):
         tensors[name] = torch.tensor([float(next(words)) for _ in range(size)], dtype=torch.float64).reshape(shape)
     assert next(words) == "END"
     assert next(words, None) is None
-    return elements, *groups, tensors
+    return schema, elements, *groups, tensors
 
 
 class NativeExportTests(unittest.TestCase):
     def test_export_preserves_all_weights_scaler_elements_and_zbl(self):
         flexible = dict(rc_inner=0.0, rc_outer=0.0, flexible=True,
                         parameters=[[0.5, 1.8, .18, 3.2, .51, .94, .28, .40, .03, .20]] * 3)
-        modes = {"local": 0, "scalar": 0, "equivariant": 1, "local_equivariant": 2, "europe": 3}
-        for mode, native_mode in modes.items():
+        cases = (
+            ("local", dict(message_layers=0), 1, 0),
+            ("scalar", dict(message_layers=2), 1, 0),
+            ("equivariant", dict(message_layers=2, message_mode="equivariant",
+                                 equivariant_channels=3), 1, 1),
+            ("local_equivariant", dict(message_layers=0, message_mode="local_equivariant",
+                                       equivariant_channels=3), 1, 2),
+            ("shared equivariant", dict(message_layers=2, state_l_max=4, angular_channels=2),
+             2, 1),
+        )
+        for label, config, expected_schema, native_mode in cases:
             for dtype in (torch.float32, torch.float64):
                 for zbl in (None, [1.0, 2.0], flexible):
-                    with self.subTest(mode=mode, dtype=dtype, zbl=zbl):
-                        layers = 0 if mode in ("local", "local_equivariant") else 2
-                        changes = dict(message_layers=layers, zbl=zbl)
-                        if mode in ("equivariant", "local_equivariant"):
-                            changes.update(message_mode=mode, equivariant_channels=3)
-                        if mode == "europe":
-                            changes.update(state_l_max=4, angular_channels=2)
-                        model = _model(**changes).to(dtype=dtype)
+                    with self.subTest(model=label, dtype=dtype, zbl=zbl):
+                        model = _model(**config, zbl=zbl).to(dtype=dtype)
                         model.set_descriptor_scaler(torch.linspace(.4, 1.6, model.input_dim))
                         before = {key: value.clone() for key, value in model.state_dict().items()}
                         with tempfile.TemporaryDirectory() as directory:
                             path = export_model(model, Path(directory) / "model")
                             self.assertEqual(path.name, "mobius.txt")
-                            elements, ints, reals, tensors = _read_export(path)
+                            schema, elements, ints, reals, tensors = _read_export(path)
+                        self.assertEqual(schema, expected_schema)
                         self.assertEqual(elements, ["Fe", "C"])
-                        self.assertEqual(ints["message_layers"], changes["message_layers"])
+                        self.assertEqual(ints["message_layers"], config["message_layers"])
                         self.assertEqual(ints["message_mode"], native_mode)
                         self.assertEqual(ints["zbl_enabled"], int(zbl is not None))
                         self.assertEqual(reals["rcut_radial"], model.params["rcut_radial"])
                         for key, value in before.items():
                             torch.testing.assert_close(tensors[key], value.double(), rtol=0, atol=0)
                             torch.testing.assert_close(model.state_dict()[key], value, rtol=0, atol=0)
+
+    def test_restrictions_export_with_the_original_schema_and_mode(self):
+        full = _model(message_layers=2, state_l_max=4, angular_channels=2)
+        cases = (
+            (False, False, 0, 0),
+            (True, False, 2, 0),
+            (False, True, 0, 2),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for angular, messages, expected_mode, expected_layers in cases:
+                with self.subTest(angular=angular, messages=messages):
+                    model = full.restrict_europe(angular_state=angular, messages=messages)
+                    path = export_model(model, Path(directory) / "reduced.txt")
+                    schema, _, ints, _, _ = _read_export(path)
+                    self.assertEqual((schema, ints["message_mode"], ints["message_layers"]),
+                                     (1, expected_mode, expected_layers))
 
     def test_sparse_angular_polynomials_and_derivatives_all_orders(self):
         torch.manual_seed(138)

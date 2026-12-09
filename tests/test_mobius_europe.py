@@ -60,12 +60,26 @@ class MobiusEuropeTests(unittest.TestCase):
         legacy = _model(dict(message_mode="equivariant", equivariant_channels=3,
                              vector_channels=2), _device())
         self.assertEqual(legacy.message_mode, "equivariant")
+        self.assertFalse(legacy.uses_shared_equivariant_messages)
+
+    def test_existing_equivariant_mode_accepts_axes_without_an_extra_mode_name(self):
+        axes = dict(state_l_max=_ORDER, angular_channels=_CHANNELS, message_layers=_LAYERS)
+        implicit = resolve_params({**_COMMON, **axes})
+        explicit = resolve_params({**_COMMON, **axes, "message_mode": "equivariant"})
+        self.assertEqual(implicit, explicit)
+        full = Mobius(explicit)
+        self.assertEqual(full.message_mode, "equivariant")
+        self.assertTrue(full.uses_shared_equivariant_messages)
+        for config in ({}, axes):
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                resolve_params({**_COMMON, **config, "message_mode": "europe"})
 
     def test_restrict_matches_legacy_models_with_one_shared_state_dict(self):
         device = _device()
         europe = _europe(device).eval()
         weights = europe.state_dict()
-        self.assertEqual(europe.message_mode, "europe")
+        self.assertEqual(europe.message_mode, "equivariant")
+        self.assertTrue(europe.uses_shared_equivariant_messages)
         cases = (
             ("Earth", False, False, dict(message_mode="scalar", message_layers=0)),
             ("Mars", True, False, dict(message_mode="local_equivariant", message_layers=0,
@@ -81,6 +95,8 @@ class MobiusEuropeTests(unittest.TestCase):
                 shared = {key: weights[key] for key in reference.state_dict()}
                 reference.load_state_dict(shared, strict=True)
                 restricted = europe.restrict_europe(angular_state=angular, messages=messages)
+                self.assertEqual(restricted.message_mode, reference.message_mode)
+                self.assertFalse(restricted.uses_shared_equivariant_messages)
                 self.assertFalse(restricted.training)
                 self.assertEqual(restricted.state_dict().keys(), shared.keys())
                 for key, tensor in restricted.state_dict().items():
@@ -171,7 +187,8 @@ class MobiusEuropeTests(unittest.TestCase):
             torch.save(dict(plugin={"name": PLUGIN_NAME}, model_params=model.params,
                             model_state_dict=model.state_dict()), checkpoint)
             restored = load_model(checkpoint, device=device).eval()
-        self.assertEqual(restored.message_mode, "europe")
+        self.assertEqual(restored.message_mode, "equivariant")
+        self.assertTrue(restored.uses_shared_equivariant_messages)
         batch = _batch(device)
         with torch.no_grad():
             actual, expected = restored(batch), model(batch)
@@ -190,6 +207,7 @@ class MobiusEuropeTests(unittest.TestCase):
         for name, values in reference.items():
             with self.subTest(checkpoint=name):
                 model = load_model(models / f"mobius-oam-{name}" / "model.pt", device=device)
+                self.assertFalse(model.uses_shared_equivariant_messages)
                 batch = _batch(device, dtype=torch.float32)
                 batch["types"] = torch.tensor(
                     [model.elements.index(s) for s in ("Fe", "C", "Fe", "C")], device=device

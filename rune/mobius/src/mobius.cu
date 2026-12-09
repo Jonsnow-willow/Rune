@@ -28,14 +28,15 @@ Model read_model(const char* path) {
   require(bool(in), std::string("cannot open ") + path);
   expect(in, "mobius1");
   Model model;
-  int count = 0, schema = 0;
+  int count = 0;
   require(bool(in >> count) && count > 0 && count <= 118, "invalid element count");
   model.elements.resize(count);
   for (auto& element : model.elements) require(bool(in >> element), "missing element");
   require(std::set<std::string>(model.elements.begin(), model.elements.end()).size() ==
               model.elements.size(), "duplicate elements");
   expect(in, "schema");
-  require(bool(in >> schema) && schema == 1, "unsupported native schema");
+  require(bool(in >> model.schema) && (model.schema == 1 || model.schema == 2),
+          "unsupported native schema");
   expect(in, "ints");
   require(bool(in >> count) && count > 0 && count < 1000, "invalid integer metadata count");
   for (int n = 0; n < count; ++n) {
@@ -43,6 +44,16 @@ Model read_model(const char* path) {
     require(bool(in >> key >> value), "invalid integer metadata");
     require(model.ints.emplace(key, value).second, "duplicate integer metadata");
   }
+  // Early process-branch exports encoded the composed EQ as schema 1/mode 3.
+  // Normalize that on-disk alias before any architecture dispatch or shape checks.
+  if (model.schema == 1 && model.i("message_mode") == 3) {
+    model.schema = 2;
+    model.ints.at("message_mode") = 1;
+  }
+  const int mode = model.i("message_mode");
+  require(mode >= 0 && mode <= 2, "unsupported message mode");
+  require(model.schema == 1 || model.passes_angular_states(),
+          "native schema 2 requires equivariant message mode");
   expect(in, "reals");
   require(bool(in >> count) && count > 0 && count < 1000, "invalid real metadata count");
   for (int n = 0; n < count; ++n) {
@@ -82,8 +93,6 @@ Model read_model(const char* path) {
     require(model.i(key) > 0, std::string("invalid ") + key);
   require(model.i("message_layers") >= 0 && model.i("blocks") >= 0, "negative layer count");
   require(model.i("activation") >= 0 && model.i("activation") <= 2, "unsupported activation");
-  const int mode = model.i("message_mode");
-  require(mode >= 0 && mode <= 3, "unsupported message mode");
   require(model.i("l_max") >= 1 && model.i("l_max") <= 8, "unsupported angular order");
   require(!model.i("message_layers") || model.i("hidden_dim") % model.i("message_groups") == 0,
           "invalid message groups");
@@ -97,7 +106,8 @@ Model read_model(const char* path) {
   const int nr=model.i("n_desc_radial"), na=model.i("n_desc_angular"), q=model.i("input_dim");
   const int l=model.i("l_max"), components=l*(l+2), ec=model.i("equivariant_channels");
   const int el=model.i("equivariant_l_max"), md=model.i("message_dim"), vc=model.i("vector_channels");
-  const bool eq=mode == 1, local_eq=mode == 2, europe=mode == 3;
+  const bool europe=model.uses_composed_eq(), local_eq=mode == 2;
+  const bool legacy_eq=model.passes_angular_states() && !europe;
   require(q == nr+na*model.i("num_L"), "descriptor dimension mismatch");
   require(!model.passes_angular_states() || (ec>0 && el>=1 && el<=l && model.i("message_layers")>0),
           "invalid equivariant dimensions");
@@ -148,11 +158,11 @@ Model read_model(const char* path) {
     const std::string p="message_blocks."+std::to_string(b);
     shape(p+".input_norm.weight",1,h); shape(p+".message_norm.weight",1,h);
     shape(p+".pair_embedding.weight",nt*nt,model.i("pair_dim"));
-    affine(p+".edge_mlp.0",md,model.i("message_basis_size")+model.i("pair_dim")+(eq?2*md+2*ec*el:0));
+    affine(p+".edge_mlp.0",md,model.i("message_basis_size")+model.i("pair_dim")+(legacy_eq?2*md+2*ec*el:0));
     affine(p+".group_gate",model.i("message_groups"),md);
     affine(p+".value_projection",h,h,false);
-    affine(p+".update.0",md,h+(eq?ec*el:vc)); affine(p+".update.2",h,md);
-    if (eq) {
+    affine(p+".update.0",md,h+(legacy_eq?ec*el:vc)); affine(p+".update.2",h,md);
+    if (legacy_eq) {
       affine(p+".center_context",md,h,false); affine(p+".neighbor_context",md,h,false);
       affine(p+".direction_gates",2*ec*el,md);
       for (int order=0; order<el; ++order)
@@ -335,9 +345,9 @@ Mobius::Mobius(const char* model_path, int number_of_atoms) : model_(read_model(
   invalid_.resize(1, mobius_native::Init::uninitialized);
   rebuild_.resize(1, mobius_native::Init::uninitialized);
   const int mode = model_.i("message_mode");
-  const char* mode_names[] = {"scalar/local", "equivariant", "local equivariant", "Europe"};
-  printf("Möbius native CUDA: %zu elements, %d message layers, mode %s (double precision).\n",
-         model_.elements.size(), model_.i("message_layers"), mode_names[mode]);
+  const char* mode_names[] = {"scalar/local", "equivariant", "local equivariant"};
+  printf("Möbius native CUDA: %zu elements, %d message layers, mode %s, schema %d (double precision).\n",
+         model_.elements.size(), model_.i("message_layers"), mode_names[mode], model_.schema);
 }
 
 mobius_native::Edges Mobius::make_edges(Box& box, const GPU_Vector<int>& types,
@@ -474,7 +484,7 @@ void Mobius::compute(Box& box, const GPU_Vector<int>& types,
   std::vector<std::shared_ptr<EquivariantCache>> angular(layers);
   const int mode = model_.i("message_mode");
   const bool equivariant = model_.passes_angular_states();
-  const bool local_equivariant = mode == 2 || mode == 3;
+  const bool local_equivariant = mode == 2 || model_.uses_composed_eq();
   std::shared_ptr<LocalEquivariantCache> local_angular;
   if (local_equivariant)
     hidden = local_equivariant_forward(model_, hidden, state.moments, local_angular, &direction);
