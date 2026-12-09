@@ -21,25 +21,21 @@ from rune.runtime.checkpoint import read_checkpoint
 from rune.training.potential import GradientTrainer
 
 
+_VARIANTS = {"Earth": (0, 0), "Mars": (2, 0), "Moon": (0, 2), "Europe": (2, 2)}
+
+
 class InitializationTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
-    def make_run(self, name, *, variant="local", seed=73):
+    def make_run(self, name, *, variant="Earth", seed=73):
         path = self.root / name
         path.mkdir()
-        message = "message_layers = 0"
-        if variant == "scalar":
-            message = "message_layers = 2"
-        elif variant == "equivariant":
-            message = """message_layers = 2
-message_mode = "equivariant"
-equivariant_channels = 2
-equivariant_l_max = 2"""
+        order, layers = _VARIANTS[variant]
         config = f"""[model]
-plugin = "rune.mobius"
+plugin = "rune.potential"
 [model.params]
 elements = ["H"]
 hidden_dim = 8
@@ -48,8 +44,9 @@ ffn_dim = 16
 message_dim = 4
 pair_dim = 4
 message_groups = 2
-vector_channels = 2
-{message}
+angular_channels = 2
+state_l_max = {order}
+message_layers = {layers}
 rcut_radial = 3.0
 rcut_angular = 3.0
 n_max_radial = 1
@@ -111,7 +108,7 @@ seed = {seed}
             torch.testing.assert_close(left[name], right[name], rtol=0, atol=0, msg=name)
 
     def test_runtime_seed_controls_initial_weights_for_every_variant(self):
-        for variant in ("local", "scalar", "equivariant"):
+        for variant in _VARIANTS:
             with self.subTest(variant=variant):
                 path = self.make_run(variant, variant=variant)
                 first = self.initial_state(path, ambient_seed=11)
@@ -129,16 +126,15 @@ seed = {seed}
             self.initial_state(
                 self.make_run(variant, variant=variant), ambient_seed=100 + index
             )
-            for index, variant in enumerate(("local", "scalar", "equivariant"))
+            for index, variant in enumerate(_VARIANTS)
         ]
-        # Local contains the descriptor, trunk, normalization and energy head
-        # shared with both message-passing variants.
+        # Earth contains the descriptor, trunk and readout shared by all four models.
         for state in states[1:]:
             for name, value in states[0].items():
                 torch.testing.assert_close(value, state[name], rtol=0, atol=0, msg=name)
 
     def test_one_epoch_cpu_training_is_reproducible(self):
-        for variant in ("local", "scalar", "equivariant"):
+        for variant in _VARIANTS:
             with self.subTest(variant=variant):
                 first_path = self.make_run(f"{variant}-first", variant=variant)
                 second_path = self.make_run(f"{variant}-second", variant=variant)

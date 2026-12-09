@@ -3,35 +3,11 @@
 Möbius EQ trained on OMat24 and fine-tuned on sAlex and MPTrj. The actual
 float32 inference weight is [model.pt](model.pt).
 
-## Use
+## Archive status
 
-After [installing RUNE](../../README.md), run this Python example from the
-repository root. The interface accepts any ASE structure within the model's
-supported element set:
-
-```python
-from ase.io import read
-from rune.mobius.plugin import build_calculator
-
-atoms = read("models/example.extxyz", index=0)
-atoms.calc = build_calculator("models/mobius-oam-eq/model.pt", device="cpu")
-energy = atoms.get_potential_energy()  # eV
-forces = atoms.get_forces()           # eV/angstrom
-stress = atoms.get_stress()           # eV/angstrom^3
-```
-
-For native GPUMD deployment, export the weight to a text potential:
-
-```python
-from rune.mobius.plugin import load_model, export_model
-
-model = load_model("models/mobius-oam-eq/model.pt", device="cpu")
-export_model(model, "mobius.txt")
-```
-
-Compile GPUMD from source with the Möbius CUDA adapter enabled, then select
-`mobius.txt` in your simulation inputs. The [deployment documentation](../../docs/deployment.md)
-provides the build and run instructions.
+The weight and recipes in this directory record the original training run.
+The EQ weights use the retired equivariant message kernel. Europe has a different
+architecture and requires its own trained weights.
 
 ## Architecture
 
@@ -68,9 +44,8 @@ The historical [pretraining recipe](recipes/pretrain/rune.toml) and
 [fine-tuning recipe](recipes/finetune/rune.toml) preserve numerical settings and
 use relative data/cache/parent paths. 
 
-The supplied `model.pt` can initialize a [new fine-tuning stage](../../docs/training.md). It omits optimizer,
-scheduler, RNG and run configuration, so it does not resume the full original
-training state.
+The inference artifact contains the model parameters and learned weights.
+Optimizer, scheduler, RNG and full run configuration were omitted.
 
 ## License
 

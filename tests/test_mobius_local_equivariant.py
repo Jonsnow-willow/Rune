@@ -13,15 +13,14 @@ import numpy as np
 import torch
 
 from rune.cli.run import main
-from rune.mobius.interface.batch import BatchBuilder
-from rune.mobius.plugin import build_calculator, build_model, export_model, load_model, resolve_params
+from rune.potential.interface.batch import BatchBuilder
+from rune.potential.plugin import build_calculator, build_model, export_model, load_model, resolve_params
 from rune.runtime.checkpoint import read_checkpoint
 
 
 _CONFIG = dict(
     elements=["Fe", "C"], hidden_dim=9, blocks=1, ffn_dim=12,
-    message_mode="local_equivariant", message_layers=0,
-    equivariant_channels=3, equivariant_l_max=3,
+    state_l_max=3, message_layers=0, angular_channels=3,
     rcut_radial=3.0, rcut_angular=2.9,
     n_max_radial=1, n_max_angular=1, basis_size_radial=2, basis_size_angular=2,
 )
@@ -61,11 +60,12 @@ def _atomic_energies(model, batch, state, moments):
     )
 
 
-def train_local_equivariant_checkpoint(run):
-    """Run one CPU training epoch and return a Local EQ checkpoint for native tests."""
-    model_config = [f"{key} = {value!r}" for key, value in _CONFIG.items()]
+def train_potential_checkpoint(run, **config_changes):
+    """Train a two-element potential on CPU for checkpoint and native tests."""
+    params = {**_CONFIG, **config_changes}
+    model_config = [f"{key} = {value!r}" for key, value in params.items()]
     config = [
-        '[model]', 'plugin = "rune.mobius"', '[model.params]', *model_config,
+        '[model]', 'plugin = "rune.potential"', '[model.params]', *model_config,
         '[data]', 'batch_size = 1', '[optimizer]', 'epochs = 1',
         '[runtime]', 'device = "cpu"', 'export_every = 1',
     ]
@@ -141,23 +141,10 @@ class MobiusLocalEquivariantTests(unittest.TestCase):
             zeroed = _atomic_energies(model, batch, state, torch.zeros_like(moments))
         self.assertGreater((full - zeroed).abs().max().item(), 1e-7)
 
-    def test_local_equivariant_mode_rejects_nonzero_message_layers(self):
-        with self.assertRaisesRegex(ValueError, "message_layers"):
-            resolve_params({**_CONFIG, "message_layers": 1})
-
     def test_training_and_resume_keep_checkpoint_and_native_export(self):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)
-            checkpoint_path = train_local_equivariant_checkpoint(run)
-            # Resume an actual optimizer, scheduler and RNG state with an old
-            # parameter dictionary, including its inactive scalar-vector width.
-            old_checkpoint = read_checkpoint(checkpoint_path)
-            legacy = dict(old_checkpoint["model_params"])
-            legacy["equivariant_l_max"] = legacy.pop("state_l_max")
-            legacy["equivariant_channels"] = legacy.pop("angular_channels")
-            legacy.update(message_mode="local_equivariant", vector_channels=8)
-            old_checkpoint["model_params"] = legacy
-            torch.save(old_checkpoint, checkpoint_path)
+            checkpoint_path = train_potential_checkpoint(run)
             with redirect_stdout(io.StringIO()):
                 main(["train", str(run), "--resume", str(checkpoint_path), "--epochs", "2"])
 
@@ -173,8 +160,6 @@ class MobiusLocalEquivariantTests(unittest.TestCase):
                            checkpoint["run_config"]["model"]["params"]):
                 self.assertEqual((params["state_l_max"], params["message_layers"],
                                   params["angular_channels"]), (3, 0, 3))
-                self.assertTrue({"message_mode", "vector_channels", "equivariant_channels",
-                                 "equivariant_l_max", "eq_kernel_version"}.isdisjoint(params))
             self.assertEqual(resolve_params(checkpoint["run_config"]["model"]["params"]),
                              checkpoint["model_params"])
             for key, value in restored.state_dict().items():

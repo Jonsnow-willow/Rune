@@ -50,18 +50,6 @@ class Checkpoint:
                 "Use a new run directory to retain a different training history."
             )
         base_model = unwrap_model(model)
-        model_params = self.model_params
-        run_config = self.config
-        normalize_params = getattr(base_model, "normalize_checkpoint_params", None)
-        if normalize_params is not None:
-            model_params = normalize_params(model_params)
-            model_section = run_config.get("model", {})
-            if "params" in model_section:
-                # Preserve the recipe format and leave the caller's config intact.
-                run_config = {
-                    **run_config,
-                    "model": {**model_section, "params": normalize_params(model_section["params"])},
-                }
         payload = {
             "model_state_dict": base_model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict()
@@ -74,8 +62,8 @@ class Checkpoint:
             "best_metric": best_metric,
             "metrics": metrics or {},
             "plugin": dict(self.plugin_identity),
-            "model_params": dict(model_params),
-            "run_config": run_config,
+            "model_params": dict(self.model_params),
+            "run_config": self.config,
             "rng_state": _get_rng_state(),
         }
         stream = tempfile.NamedTemporaryFile(
@@ -115,13 +103,11 @@ class Checkpoint:
             self.plugin_identity,
             checkpoint_label=str(path),
         )
-        saved_params = checkpoint.get("model_params")
-        current_params = self.model_params
-        normalize_params = getattr(base_model, "normalize_checkpoint_params", None)
-        if normalize_params is not None and isinstance(saved_params, dict):
-            saved_params = normalize_params(saved_params)
-            current_params = normalize_params(current_params)
-        _check_params(saved_params, current_params, checkpoint_label=str(path))
+        _check_params(
+            checkpoint.get("model_params"),
+            self.model_params,
+            checkpoint_label=str(path),
+        )
         if optimizer is not None:
             if not isinstance(checkpoint.get("optimizer_state_dict"), dict):
                 raise ValueError(

@@ -23,45 +23,21 @@ void expect(std::istream& in, const char* expected) {
           std::string("expected '") + expected + "' in model file");
 }
 
-// Translate the first two on-disk schemas once. Every evaluator below this
-// boundary uses the state order, message depth and directional channel width.
-void read_architecture(Model& model) {
-  const char* legacy_fields[]={"message_mode", "vector_channels", "equivariant_channels", "equivariant_l_max"};
-  const int layers=model.i("message_layers");
-  if (model.schema<3) {
-    const int mode=model.i("message_mode"), vectors=model.i("vector_channels");
-    require(mode>=0 && mode<=3 && (model.schema==1 || mode==1),
-            "unsupported legacy message mode or schema");
-    require(vectors>=0, "negative vector channels");
-    const int order=mode==0 ? 0 : model.i("equivariant_l_max");
-    const int channels=mode==0 ? vectors : model.i("equivariant_channels");
-    if (mode==2)
-      require(order>0 && layers==0, "invalid local equivariant dimensions or message layer count");
-    else if (mode!=0)
-      require(order>0 && layers>0, "invalid equivariant dimensions");
-    // The original EQ used a different edge kernel. Both later encodings
-    // (schema 1/mode 3 and schema 2/mode 1) use the composed kernel.
-    const bool legacy_eq=model.schema==1 && mode==1;
-    if (mode!=0 && mode!=2 && !legacy_eq)
-      require(vectors==channels, "Europe vector and angular widths must match");
-    model.ints["state_l_max"]=order;
-    model.ints["angular_channels"]=channels;
-    model.ints["eq_kernel_version"]=legacy_eq ? 1 : 2;
-    for (const char* name : legacy_fields) model.ints.erase(name);
-  } else {
-    for (const char* name : legacy_fields)
-      require(!model.ints.count(name), std::string("legacy field in native schema 3: ")+name);
-    require(model.ints.count("state_l_max") && model.ints.count("angular_channels"),
-            "native schema 3 requires state_l_max and angular_channels");
-    if (model.ints.count("eq_kernel_version"))
-      require(model.passes_angular_states(), "eq_kernel_version requires angular message layers");
-    else model.ints["eq_kernel_version"]=2;
-  }
-  const int order=model.i("state_l_max"), channels=model.i("angular_channels");
+void validate_architecture(const Model& model) {
+  const std::set<std::string> fields={
+      "n_desc_radial", "n_desc_angular", "k_max_radial", "k_max_angular", "l_max",
+      "hidden_dim", "blocks", "ffn_dim", "message_layers", "message_dim", "pair_dim",
+      "message_groups", "state_l_max", "angular_channels", "message_basis_size",
+      "max_neighbors_radial", "max_neighbors_angular", "n_types", "num_L", "input_dim",
+      "activation", "zbl_enabled", "zbl_flexible"};
+  for (const auto& field : model.ints)
+    require(fields.count(field.first), "unsupported integer field: "+field.first);
+  for (const auto& key : fields)
+    require(model.ints.count(key), "missing integer field: "+key);
+  const int layers=model.i("message_layers"), order=model.i("state_l_max");
+  const int channels=model.i("angular_channels");
   require(layers>=0 && order>=0 && order<=model.i("l_max") && channels>=0 && (!order || channels>0),
           "invalid message layers, state order or angular channels");
-  const int version=model.i("eq_kernel_version");
-  require(version==1 || version==2, "unsupported equivariant kernel version");
 }
 
 Model read_model(const char* path) {
@@ -76,7 +52,8 @@ Model read_model(const char* path) {
   require(std::set<std::string>(model.elements.begin(), model.elements.end()).size() ==
               model.elements.size(), "duplicate elements");
   expect(in, "schema");
-  require(bool(in >> model.schema) && model.schema >= 1 && model.schema <= 3,
+  int schema;
+  require(bool(in >> schema) && schema == 3,
           "unsupported native schema");
   expect(in, "ints");
   require(bool(in >> count) && count > 0 && count < 1000, "invalid integer metadata count");
@@ -85,7 +62,7 @@ Model read_model(const char* path) {
     require(bool(in >> key >> value), "invalid integer metadata");
     require(model.ints.emplace(key, value).second, "duplicate integer metadata");
   }
-  read_architecture(model);
+  validate_architecture(model);
   expect(in, "reals");
   require(bool(in >> count) && count > 0 && count < 1000, "invalid real metadata count");
   for (int n = 0; n < count; ++n) {
@@ -138,8 +115,6 @@ Model read_model(const char* path) {
   const int nr=model.i("n_desc_radial"), na=model.i("n_desc_angular"), q=model.i("input_dim");
   const int l=model.i("l_max"), components=l*(l+2), ec=model.i("angular_channels");
   const int el=model.i("state_l_max"), md=model.i("message_dim");
-  const bool europe=model.uses_composed_eq();
-  const bool legacy_eq=model.passes_angular_states() && !europe;
   require(q == nr+na*model.i("num_L"), "descriptor dimension mismatch");
   auto shape = [&](const std::string& name, int rows, int cols) {
     const auto found=model.tensors.find(name);
@@ -158,7 +133,7 @@ Model read_model(const char* path) {
   shape("desc.basis_offsets",1,components+1);
   shape("desc.invariant_offsets",1,model.i("num_L")+1);
   shape("desc.orthonormal_scale",1,components);
-  if (europe) {
+  if (model.passes_angular_states()) {
     // Europe converts Cartesian vectors to the normalized real l=1 basis
     // and divides their squared norms by this same metric at readout.
     double l1_scale[3];
@@ -176,7 +151,7 @@ Model read_model(const char* path) {
   }
   for (int order=0; order<el; ++order)
     affine("direction_encoder.projections."+std::to_string(order),ec,na,false);
-  if (model.uses_local_angular_update()) {
+  if (el>0) {
     checked_work_size(size_t(ec)*el*(el+2));
     affine("local_equivariant_update.update.0",md,ec*el);
     affine("local_equivariant_update.update.2",h,md);
@@ -185,20 +160,15 @@ Model read_model(const char* path) {
     const std::string p="message_blocks."+std::to_string(b);
     shape(p+".input_norm.weight",1,h); shape(p+".message_norm.weight",1,h);
     shape(p+".pair_embedding.weight",nt*nt,model.i("pair_dim"));
-    affine(p+".edge_mlp.0",md,model.i("message_basis_size")+model.i("pair_dim")+(legacy_eq?2*md+2*ec*el:0));
+    affine(p+".edge_mlp.0",md,model.i("message_basis_size")+model.i("pair_dim"));
     affine(p+".group_gate",model.i("message_groups"),md);
     affine(p+".value_projection",h,h,false);
-    affine(p+".update.0",md,h+(legacy_eq?ec*el:ec)); affine(p+".update.2",h,md);
-    if (legacy_eq) {
-      affine(p+".center_context",md,h,false); affine(p+".neighbor_context",md,h,false);
-      affine(p+".direction_gates",2*ec*el,md);
-      for (int order=0; order<el; ++order)
-        affine(p+".direction_mix."+std::to_string(order),ec,ec,false);
-    } else if (ec) {
+    affine(p+".update.0",md,h+ec); affine(p+".update.2",h,md);
+    if (ec) {
       affine(p+".vector_gate",ec,md); affine(p+".vector_source",ec,h,false);
       affine(p+".vector_mix",ec,ec,false);
     }
-    if (europe) {
+    if (model.passes_angular_states()) {
       affine(p+".direction_gates",(2*el-1)*ec,md+2*ec*el);
       for (int order=0; order<el; ++order)
         affine(p+".direction_mix."+std::to_string(order),ec,ec,false);
@@ -371,8 +341,8 @@ Mobius::Mobius(const char* model_path, int number_of_atoms) : model_(read_model(
   offsets_.resize(size_t(number_of_atoms)+1, mobius_native::Init::uninitialized);
   invalid_.resize(1, mobius_native::Init::uninitialized);
   rebuild_.resize(1, mobius_native::Init::uninitialized);
-  printf("Möbius native CUDA: %zu elements, %d message layers, state order %d, schema %d (double precision).\n",
-         model_.elements.size(), model_.i("message_layers"), model_.i("state_l_max"), model_.schema);
+  printf("Möbius native CUDA: %zu elements, %d message layers, state order %d, schema 3 (double precision).\n",
+         model_.elements.size(), model_.i("message_layers"), model_.i("state_l_max"));
 }
 
 mobius_native::Edges Mobius::make_edges(Box& box, const GPU_Vector<int>& types,
@@ -508,11 +478,10 @@ void Mobius::compute(Box& box, const GPU_Vector<int>& types,
   std::vector<std::shared_ptr<MessageCache>> scalar(layers);
   std::vector<std::shared_ptr<EquivariantCache>> angular(layers);
   const bool equivariant = model_.passes_angular_states();
-  const bool local_equivariant = model_.uses_local_angular_update();
+  const bool local_equivariant = model_.i("state_l_max")>0;
   std::shared_ptr<LocalEquivariantCache> local_angular;
   if (local_equivariant)
     hidden = local_equivariant_forward(model_, hidden, state.moments, local_angular, &direction);
-  else if (equivariant) direction = direction_forward(model_, state.moments);
   for (int layer=0; layer<layers; ++layer) {
     const std::string prefix = "message_blocks."+std::to_string(layer);
     if (equivariant) {
@@ -542,7 +511,7 @@ void Mobius::compute(Box& box, const GPU_Vector<int>& types,
   if (local_equivariant) {
     // The angular update adds a residual to hidden, so dh also flows unchanged to local_backward.
     d_moments = local_equivariant_backward(model_,*local_angular,dh,equivariant ? &d_direction : nullptr);
-  } else if (equivariant) d_moments = direction_backward(model_,d_direction);
+  }
   Tensor dq = local_backward(model_,*local,dh);
   descriptor_backward(model_,edges,state,dq,d_moments,d_harmonics,edge_gradient);
   add_zbl(model_,edges,energy,edge_gradient);

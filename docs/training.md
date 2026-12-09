@@ -2,20 +2,19 @@
 
 [Documentation](README.md) · [Configuration](configuration.md)
 
-RUNE fits energy, force, and virial labels with the same CLI for NEP4 and
-Möbius. A run directory contains one `rune.toml` and references to its data.
+RUNE fits Möbius models to energy, force and virial labels. A run directory contains one `rune.toml` and references to its data.
 Run all commands below from the project root after
 [setting up the environment](installation.md).
 
 ## Train on your data
 
-Create a directory such as `runs/nep` with `rune.toml` and your labeled data.
-The [complete NEP4 configuration](configuration.md#a-complete-nep4-run) can be
+Create a directory such as `runs/my-model` with `rune.toml` and your labeled data.
+The [complete configuration](configuration.md#a-complete-run) can be
 used as the starting input. Select the elements and numerical settings for
 your system before training:
 
 ```bash
-python -m rune.cli.run train runs/nep
+python -m rune.cli.run train runs/my-model
 ```
 
 Add `--device cuda` to use a CUDA GPU instead of the configured device.
@@ -49,46 +48,33 @@ are stored under `data.index_dir`, which defaults to `.rune_index` in the run.
 
 ## Fine-tune a trained model
 
-The three OAM weights are usable starting points for a new optimization stage.
-The model directories include historical training configurations with the
-corresponding architectures. For EQ, copy its configuration into a new run:
+Start a new run from a current training checkpoint. For example, copy the
+configuration that produced `runs/my-model/checkpoints/best.pt`:
 
 ```bash
-mkdir -p runs/eq-finetune
-cp models/mobius-oam-eq/recipes/finetune/rune.toml runs/eq-finetune/rune.toml
+mkdir -p runs/my-finetune
+cp runs/my-model/rune.toml runs/my-finetune/rune.toml
 ```
 
-Supply your own labeled data at `data/train.xyz` under the project root.
-In the copied `rune.toml`, replace the existing `[finetune]` and `[data]`
-sections with:
+Keep the same `[model]` section, including element order. Add a checkpoint
+path relative to the new directory and update the existing `[data]` section
+to point to the new labeled data. The example expects `train.xyz` in
+`runs/my-finetune`.
 
 ```toml
 [finetune]
-checkpoint = "../../models/mobius-oam-eq/model.pt"
+checkpoint = "../my-model/checkpoints/best.pt"
 
 [data]
-train_file = "../../data/train.xyz"
-# test_file = "../../data/test.xyz"
+train_file = "train.xyz"
 batch_size = 5
 ```
 
-These paths apply to `runs/eq-finetune`. Replacing the whole `[data]` section
-also removes the historical mixed-data repetition settings. Uncomment
-`test_file` if you provide validation data. Keep the full `[model]` section:
-the plugin, exact element order, and resolved parameters must match the source
-weight. Set `runtime.device = "auto"` for automatic device selection, and
-choose epochs, learning rate, batch size, and loss weights for your task.
-Then launch:
+Choose the learning rate, epochs and loss weights for this stage, then run
 
 ```bash
-python -m rune.cli.run finetune runs/eq-finetune
+python -m rune.cli.run finetune runs/my-finetune
 ```
-
-For another architecture, start from the historical
-[Local configuration](../models/mobius-oam-loc/recipes/finetune/rune.toml) or
-[MP configuration](../models/mobius-oam-mp/recipes/finetune/rune.toml), and set
-`finetune.checkpoint` to its corresponding `model.pt`. Use a new run directory
-and adjust all relative paths to that location.
 
 Fine-tuning loads all weights and the saved descriptor scaler, then creates a
 new optimizer, scheduler, epoch count, best score, and random state using the
@@ -96,10 +82,6 @@ configured seed. It does not automatically freeze layers, refit energy
 references, or choose new loss weights. Leave `runtime.resume_model_only` at
 its default `false`; the fine-tuning entry selects weights-only initialization
 when it starts a new stage.
-
-The bundled inference weights do not contain the optimizer/RNG state needed to
-resume their historical training. They initialize a new stage. Full checkpoints
-written by your new stage can subsequently be resumed.
 
 ## Mixed training data
 
@@ -131,8 +113,8 @@ mechanism; select source proportions for your own training objective.
 Use `torchrun` to launch one process per GPU:
 
 ```bash
-torchrun --nproc_per_node=2 -m rune.cli.run train runs/nep --device cuda
-torchrun --nproc_per_node=2 -m rune.cli.run finetune runs/eq-finetune --device cuda
+torchrun --nproc_per_node=2 -m rune.cli.run train runs/my-model --device cuda
+torchrun --nproc_per_node=2 -m rune.cli.run finetune runs/my-finetune --device cuda
 ```
 
 `data.batch_size` is per process. With eight GPUs, batch size 16 per process,
@@ -144,8 +126,8 @@ epoch boundaries.
 ## Continue a run
 
 ```bash
-python -m rune.cli.run finetune runs/eq-finetune --resume checkpoints/last.pt --epochs 2
-python -m rune.cli.run train runs/nep --resume checkpoints/last.pt --epochs 100
+python -m rune.cli.run finetune runs/my-finetune --resume checkpoints/last.pt --epochs 2
+python -m rune.cli.run train runs/my-model --resume checkpoints/last.pt --epochs 100
 ```
 
 `--epochs` is the total target, not the number of additional epochs. `--resume`
@@ -158,7 +140,7 @@ is not supported.
 To inspect a checkpoint without loading the run configuration:
 
 ```bash
-python -m rune.cli.run report runs/eq-finetune --checkpoint checkpoints/last.pt
+python -m rune.cli.run report runs/my-finetune --checkpoint checkpoints/last.pt
 ```
 
 ## Outputs and checkpoint retention
@@ -166,7 +148,7 @@ python -m rune.cli.run report runs/eq-finetune --checkpoint checkpoints/last.pt
 A run writes:
 
 ```text
-runs/eq-finetune/
+runs/my-finetune/
 ├── rune.toml
 ├── checkpoints/
 │   ├── best.pt
@@ -200,7 +182,5 @@ updates, but normal completion still writes `last.pt`. `best.pt` tracks the best
 score. Checkpoints are published atomically, so a failed write does not replace
 the previous complete checkpoint.
 
-Models with an export capability write a final native text potential after
-training; `runtime.export_every` also enables periodic exports. NEP4 writes
-`nep.txt`, and Möbius writes `mobius.txt`. See
-[deployment](deployment.md) to use those files in GPUMD.
+Training writes `exports/mobius.txt` at completion. Set `runtime.export_every`
+to enable periodic exports. See [deployment](deployment.md) to use the file in GPUMD.

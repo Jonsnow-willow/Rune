@@ -35,14 +35,11 @@ flowchart LR
 | [`datasets/`](../rune/datasets/) | Read structures and labels, construct periodic neighbor geometry and form batches. |
 | [`training/`](../rune/training/) | Training, fine-tuning, losses, optimization and epoch execution. |
 | [`runtime/`](../rune/runtime/) | Distributed execution, checkpoint state, logging and random state. |
-| [`nep/`](../rune/nep/) and [`mobius/`](../rune/mobius/) | Model parameters, descriptors, network, derivatives and external interfaces. |
+| [`potential/`](../rune/potential/) | Model parameters, descriptors, network, derivatives and external interfaces. |
 
 Each model plugin exposes `resolve_params()`, `build_model()` and
 `get_ddp_options()`. Loading, export and Calculator construction are optional
-model capabilities. The shared CLI and trainer do not select a model through
-model-name branches, and the two built-in model packages do not import one
-another. This keeps model changes local while retaining common training
-behavior.
+model capabilities. The CLI loads the plugin named in the run configuration.
 
 Checkpoints record the plugin identity, resolved model parameters, run
 configuration, model weights, optimizer and scheduler states, epoch, metrics
@@ -66,12 +63,10 @@ $$
 
 The inputs are element identities, positions and the periodic cell. Radial and
 angular neighbor lists retain periodic image displacements. The
-[Möbius descriptor](../rune/mobius/descriptor.py) uses element-pair-dependent
+[Möbius descriptor](../rune/potential/descriptor.py) uses element-pair-dependent
 radial functions and angular moment contractions to obtain local rotational
-invariants. Its Chebyshev basis and NEP-style descriptor mathematics follow
-the GPUMD conventions; the model owns its implementation independently of
-RUNE's NEP package. The upstream mathematical implementation is available in
-[GPUMD's NEP utilities](https://github.com/brucefan1983/GPUMD/blob/a8416f3466bc35741a33669a948cc3569d2c6be7/src/utilities/nep_utilities.cuh).
+invariants. Its Chebyshev basis and moment contractions follow the
+[GPUMD descriptor conventions](https://github.com/brucefan1983/GPUMD/blob/a8416f3466bc35741a33669a948cc3569d2c6be7/src/utilities/nep_utilities.cuh).
 
 The descriptor is scaled by the stored `q_scaler`, projected to a shared hidden
 space, combined with an element embedding and processed by local residual
@@ -82,16 +77,24 @@ weights.
 
 Forces and virials are derived from this same energy. The PyTorch path uses
 automatic differentiation for network partial derivatives and analytical
-contraction for descriptor geometry. MP and EQ also contribute explicit edge
-derivatives from message passing. EQ and Local EQ include derivatives through
+contraction for descriptor geometry. Moon and Europe also contribute explicit edge
+derivatives from message passing. Mars and Europe include derivatives through
 their angular states. These paths are combined in
-[`model.py`](../rune/mobius/model.py), rather than fitting a separate force
+[`model.py`](../rune/potential/model.py), rather than fitting a separate force
 output. RUNE returns a nine-component virial per structure; its ASE interface
 converts the total virial to stress using $\boldsymbol\sigma=-\mathbf W/V$.
 
 ## Möbius variants
 
-### The two-axis family
+| Node representation | Local | With hidden-state messages |
+| --- | --- | --- |
+| Scalar between blocks (`state_l_max = 0`) | Earth | Moon |
+| Scalar and angular (`state_l_max > 0`) | Mars | Europe |
+
+Set `message_layers = 0` for local models and a positive depth for message
+passing. All four use geometric neighbors in the descriptor. The shared width
+`angular_channels` sets the number of angular channels in Mars and Europe
+and the number of transient vector channels in Moon.
 
 Earth, Mars, Moon and Europe share the descriptor, scalar encoder and energy
 head. Mars's angular encoder mixes radial channels independently at each
@@ -117,116 +120,15 @@ Removing the message blocks leaves Mars's local update. Removing the angular
 state leaves Moon's transient vector calculation at every layer. Removing
 both leaves Earth. [Configuration and shared-weight restrictions](configuration.md#möbius-architectures)
 
-### Historical checkpoint architectures
-
-Existing Local (Earth), Local EQ (Mars), MP (Moon) and EQ checkpoints use
-the following calculation paths. In particular, historical EQ weights select
-the original edge network and angular injection described below.
-
-```mermaid
-flowchart TD
-    X["Elements, positions and periodic cell"] --> Q["Local invariant descriptors"]
-    Q --> H["Scaling, element embedding and local residual blocks"]
-    H --> L["Local: no hidden-feature messages"]
-    H --> A["Local EQ: atomwise angular contractions"]
-    H --> M["MP: grouped scalar messages and transient vector aggregation"]
-    X -->|"Edge geometry"| M
-    H --> E["EQ: scalar messages and persistent angular states"]
-    X --> Y["Normalized angular moments"]
-    Y --> A
-    Y --> E
-    X -->|"Edge geometry and harmonics"| E
-    L --> R["Normalized scalar state and element-specific energy head"]
-    A -->|"Scalar state informed by angular norms"| R
-    M -->|"Scalar state between blocks"| R
-    E -->|"Scalar state informed by angular norms"| R
-    R --> S["Atomic energy sum and optional ZBL"]
-    S --> F["Energy, conservative forces and virial"]
-```
-
-The branches are alternative models, not consecutive stages of a single
-network. Their names specify representation choices, not a guaranteed accuracy
-ranking.
-
-| Atomic state | Local updates | Message passing |
-|---|---|---|
-| Invariant scalars | Local (`"scalar"`, 0 layers) | MP (`"scalar"`, positive layers) |
-| Scalars and equivariant angular states | Local EQ (`"local_equivariant"`, 0 layers) | EQ (`"equivariant"`, positive layers) |
-
-The selectors in the table are `message_mode` and `message_layers`.
-
-### Local
-
-Local reads the atomic energy directly from the local residual representation.
-It already includes neighboring distances and angles through the many-body
-descriptor. Setting the number of message layers to zero removes exchange of
-hidden atomic features, not the geometric neighbors used by the descriptor.
-Local weights must be trained for this architecture; deleting message layers
-from an MP checkpoint does not preserve its predictions.
-
-### Local EQ
-
-Local EQ projects normalized angular moments with the same `DirectionEncoder`
-as EQ. It contracts each angular order to squared norms and uses the same
-atomwise scalar update as EQ to incorporate those invariants before the energy
-head. The update uses only the state of the atom whose energy it contributes to.
-Neighbor geometry still enters through the local descriptor and angular moments.
-Local EQ uses its own trained weights.
-
-### MP: scalar state with transient directional information
-
-The [MP block](../rune/mobius/message.py) divides scalar channels into groups.
-Edge gates computed from radial basis functions and ordered element-pair
-embeddings weight the neighboring scalar features before accumulation at the
-receiving atom.
-
-A narrower vector branch accumulates neighbor-conditioned scalars along edge
-unit vectors. A channel mixing operation acts identically on the three spatial
-components. Squared vector norms then convert this branch to scalar invariants,
-which join the grouped scalar message in a residual update. The vectors are
-recreated in each block and do not persist across blocks. `vector_channels = 0`
-disables this branch without removing scalar message passing.
-
-### EQ: persistent angular state with invariant gates
-
-The [EQ implementation](../rune/mobius/equivariant.py) initializes angular states
-from the descriptor's normalized angular moments. For each angular order
-$\ell$, a channel projection is shared across its $2\ell+1$ components. The
-normalization is part of the representation: raw NEP-style polynomial
-components do not have the Euclidean metric used by the directional norms.
-
-Each message block retains a state $H_i^{\ell}$ and updates it schematically as
-
-$$
-H_i^{\ell\prime}=H_i^\ell+
-\sum_j f_c(r_{ij})\left[
-a_{ij}^\ell W_\ell H_j^\ell+
-b_{ij}^\ell Y_\ell(\widehat{\mathbf r}_{ij})\right].
-$$
-
-The gates are scalar, channel-dependent quantities shared across the angular
-components of a given order. Their inputs include radial and element-pair
-features, scalar contexts at both ends of the edge, and invariant projections
-of each endpoint's angular state onto the edge harmonics. $W_\ell$ mixes
-channels within the same angular order. Squared norms of the updated angular
-states feed back into the scalar residual update.
-
-Thus EQ transports directional information between blocks, whereas MP
-contracts its directional branch immediately. The implementation uses scalar
-gates, same-order projections and channel mixing. It does not implement a
-general tensor-product algebra or arbitrary coupling between angular orders.
-The [equivariance tests](../tests/test_mobius_equivariant.py) cover the specific
-implemented transformations and derivative paths.
-
 ## ASE and native GPUMD deployment
 
-The [ASE Calculator](../rune/mobius/interface/calculator.py) uses the PyTorch
+The [ASE Calculator](../rune/potential/interface/calculator.py) uses the PyTorch
 model for energy, force and stress evaluation. The separate
-[exporter](../rune/mobius/export.py) writes `mobius.txt` for all four variants,
-including the branch, element order, dimensions, descriptor definitions, scaler,
+[exporter](../rune/potential/export.py) writes `mobius.txt` for all four variants,
+including the two axes, element order, dimensions, descriptor definitions, scaler,
 ZBL settings and parameters.
 
-The optional [GPUMD adapter](../rune/mobius/install_gpumd.py) installs an explicit
+The optional [GPUMD adapter](../rune/potential/install_gpumd.py) installs an explicit
 CUDA evaluator that reads the model dimensions at runtime. It uses cuBLAS for
 dense projections and does not require PyTorch or LibTorch during native
 inference. The current native implementation uses double precision, reuses
@@ -238,7 +140,7 @@ and the transposed atomic-virial conventions between RUNE and GPUMD. See the
 
 The native interface rejects neighbor overflow, unsupported partial-system
 potential assignments and intermediate workloads outside its 32-bit indexing
-range. The native Local variant is the only one that currently accepts the
+range. The native Earth variant is the only one that currently accepts the
 heat-current observables `compute_hac`, `compute_hnemd`, `compute_hnemdec`,
 `compute_shc`, and `compute ... jp`.
 Interface parity covers energy, forces and total virial. Validation of the

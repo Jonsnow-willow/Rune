@@ -5,16 +5,14 @@
 # RUNE
 
 RUNE trains, fine-tunes, and deploys machine-learned interatomic potentials.
-It supports NEP4 and Möbius models, energy/force/virial training, ASE prediction,
-and native GPUMD deployment.
+It fits Möbius potentials to energies, forces and virials, predicts with ASE,
+and exports a native CUDA evaluator for GPUMD.
 
 Möbius offers four combinations of angular state and message passing.
 **Earth** uses local invariant features. **Mars** adds an atomwise readout of
 angular moments. **Moon** exchanges scalar features with transient vector
 messages. **Europe** combines Mars's local update with Moon's messages and
-transports angular states between atoms. The existing Local, MP, and EQ OAM
-checkpoints retain their original architectures and training configurations.
-The bundled EQ checkpoint uses the earlier equivariant message kernel.
+transports angular states between atoms.
 [Möbius configuration](docs/configuration.md#möbius-architectures)
 
 ## Setup
@@ -34,47 +32,32 @@ For development, use `python -m pip install -e .`. The equivalent module CLI is
 from this source checkout.
 See [environment setup](docs/installation.md) for Windows and CUDA details.
 
-## Möbius-OAM models
+## Archived Möbius-OAM models
 
-OAM denotes OMat24 pretraining followed by fine-tuning on sAlex and MPTrj.
-All three models encode the same 89 elements and completed one mixed
-fine-tuning epoch. Each model directory contains `model.pt`, a model card,
-and pretraining/fine-tuning configurations under `recipes/`.
-These model files and configurations are repository assets, separate from the
-installed Python package.
-
-| Model | Parameters | Hidden-state interaction | OMat24 pretraining | Matbench CPS (local) |
-| --- | ---: | --- | --- | ---: |
-| [Local](models/mobius-oam-loc/README.md) | 2,977,803 | Local invariant features | 6 cosine epochs | 0.680395 |
-| [MP](models/mobius-oam-mp/README.md) | 3,327,499 | Scalar messages, transient vectors | 6 cosine epochs | 0.772360 |
-| [EQ](models/mobius-oam-eq/README.md) | 5,001,403 | Persistent angular states | 6 cosine epochs | 0.840992 |
-
-The [model catalog](models/README.md) lists supported elements and weight
-details. Training, validation, and benchmark analysis are described in the
-[paper](paper/README.md).
+The [OAM catalog](models/README.md) records the published Local, MP and EQ
+weights, original recipes and benchmark scores. Those artifacts use the
+earlier model format. The instructions below use a checkpoint from a current
+training run.
 
 ## Use a trained model
 
-The weights are in `models/`; no separate download is needed for these examples.
-Create a silicon cell with ASE and evaluate it with the EQ model:
+After training a model that includes Si in `runs/my-model`, evaluate a silicon cell with ASE.
 
 ```python
 from ase.build import bulk
-from rune.mobius.plugin import build_calculator
+from rune.potential.plugin import build_calculator
 
 atoms = bulk("Si", "diamond", a=5.43, cubic=True)
-atoms.calc = build_calculator("models/mobius-oam-eq/model.pt", device="cpu")
+atoms.calc = build_calculator("runs/my-model/checkpoints/best.pt", device="cpu")
 
 print("Energy (eV):", atoms.get_potential_energy())
 print("Forces (eV/Å):", atoms.get_forces())
 print("Stress (eV/Å³):", atoms.get_stress(voigt=False))
 ```
 
-Change `mobius-oam-eq` to `mobius-oam-loc` or `mobius-oam-mp` to use either
-of the other trained models. Replace `atoms` with your own ASE structure,
-for example loaded with `ase.io.read`. Stress requires a cell with positive volume; the
-[inference guide](docs/inference.md) also covers molecules, GPU prediction,
-and NEP files.
+Use your own structure with `ase.io.read`. Stress requires a cell with positive
+volume. The [inference guide](docs/inference.md) covers molecules and GPU
+prediction.
 
 ## Train and fine-tune
 
@@ -87,45 +70,31 @@ python -m rune.cli.run train runs/my-model
 python -m rune.cli.run train runs/my-model --resume checkpoints/last.pt --epochs 100
 ```
 
-For fine-tuning, copy the selected model's training configuration into a new
-run directory. For EQ:
+To initialize a new optimization stage, copy the current training configuration
+to a fresh run directory, set `finetune.checkpoint` to the source checkpoint
+and update the data paths.
 
 ```bash
-mkdir -p runs/eq-finetune
-cp models/mobius-oam-eq/recipes/finetune/rune.toml runs/eq-finetune/rune.toml
+python -m rune.cli.run finetune runs/my-finetune
 ```
 
-Keep `[model]` unchanged, set `finetune.checkpoint` to
-`"../../models/mobius-oam-eq/model.pt"`, and replace the historical `[data]`
-section with your own files and batch settings. Choose epochs, learning rate,
-loss weights, and runtime device using the
-[fine-tuning guide](docs/training.md#fine-tune-a-trained-model), then launch:
-
-```bash
-python -m rune.cli.run finetune runs/eq-finetune
-```
-
-Fine-tuning starts a new optimization history from the selected weights.
-Use `--resume` for a full checkpoint from your own run; `--epochs` is the total
-target epoch count.
+See the [fine-tuning guide](docs/training.md#fine-tune-a-trained-model) for
+the run layout and checkpoint path.
 
 ## Deploy in GPUMD
 
-The models are distributed as `.pt` weights. Export a native text potential
-from the RUNE project root:
+Export a native text potential from a current training checkpoint.
 
 ```python
-from rune.mobius.plugin import load_model, export_model
+from rune.potential.plugin import load_model, export_model
 
-model = load_model("models/mobius-oam-eq/model.pt", device="cpu")
-export_model(model, "runs/gpumd-eq/mobius.txt")
+model = load_model("runs/my-model/checkpoints/best.pt", device="cpu")
+export_model(model, "runs/gpumd/mobius.txt")
 ```
 
 Then compile GPUMD with the Möbius CUDA adapter and select `potential mobius.txt`
-in `run.in`, following the [deployment guide](docs/deployment.md). NEP4 exports
-use the standard `nep.txt` path and do not require the Möbius adapter. Native
-inference does not require Python or PyTorch. The exporter creates the output
-directory automatically.
+in `run.in`, following the [deployment guide](docs/deployment.md). Native
+inference runs directly on the GPU.
 
 ## Authors:
 

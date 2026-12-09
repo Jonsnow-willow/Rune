@@ -35,7 +35,7 @@ class MessageBlock(nn.Module):
         message_dim: int,
         pair_dim: int,
         message_groups: int,
-        vector_channels: int,
+        angular_channels: int,
         n_elements: int,
         basis_size: int,
         cutoff: float,
@@ -50,8 +50,8 @@ class MessageBlock(nn.Module):
                 f"hidden_dim ({hidden_dim}) must be divisible by "
                 f"message_groups ({message_groups})."
             )
-        if vector_channels < 0:
-            raise ValueError("vector_channels cannot be negative.")
+        if angular_channels < 0:
+            raise ValueError("angular_channels cannot be negative.")
         if basis_size <= 0:
             raise ValueError("message basis_size must be positive.")
         if cutoff <= 0.0:
@@ -60,7 +60,7 @@ class MessageBlock(nn.Module):
         self.hidden_dim = int(hidden_dim)
         self.message_groups = int(message_groups)
         self.group_width = self.hidden_dim // self.message_groups
-        self.vector_channels = int(vector_channels)
+        self.angular_channels = int(angular_channels)
         self.basis_size = int(basis_size)
         self.cutoff = float(cutoff)
         self.n_elements = int(n_elements)
@@ -76,22 +76,22 @@ class MessageBlock(nn.Module):
         self.group_gate = nn.Linear(message_dim, self.message_groups)
         self.value_projection = nn.Linear(hidden_dim, hidden_dim, bias=False)
 
-        if self.vector_channels:
-            self.vector_gate = nn.Linear(message_dim, self.vector_channels)
+        if self.angular_channels:
+            self.vector_gate = nn.Linear(message_dim, self.angular_channels)
             self.vector_source = nn.Linear(
-                hidden_dim, self.vector_channels, bias=False
+                hidden_dim, self.angular_channels, bias=False
             )
             # A fixed-width channel mixing before contraction increases the
             # rank of directional correlations without a tensor product.
             self.vector_mix = nn.Linear(
-                self.vector_channels, self.vector_channels, bias=False
+                self.angular_channels, self.angular_channels, bias=False
             )
         else:
             self.vector_gate = None
             self.vector_source = None
             self.vector_mix = None
 
-        update_input_dim = hidden_dim + self.vector_channels
+        update_input_dim = hidden_dim + self.angular_channels
         self.message_norm = RMSNorm(hidden_dim, eps=norm_eps)
         self.update = nn.Sequential(
             nn.Linear(update_input_dim, message_dim),
@@ -147,7 +147,7 @@ class MessageBlock(nn.Module):
                 (n_atoms, self.hidden_dim)
             ) + parameter_dependency
             mixed = hidden.new_zeros(
-                (n_atoms, self.vector_channels, 3)
+                (n_atoms, self.angular_channels, 3)
             ) + parameter_dependency
             return (
                 scalar_message,
@@ -174,14 +174,14 @@ class MessageBlock(nn.Module):
             0, center.unsqueeze(-1).expand_as(edge_values), edge_values
         )
 
-        if self.vector_channels:
+        if self.angular_channels:
             vector_gates = torch.sigmoid(self.vector_gate(edge_hidden))
             vector_gates = vector_gates * cutoff.unsqueeze(-1)
             source = self.vector_source(normalized)[neighbor]
             edge_vectors = (
                 vector_gates * source
             ).unsqueeze(-1) * unit_vectors.unsqueeze(1)
-            vector_sum = hidden.new_zeros((n_atoms, self.vector_channels, 3))
+            vector_sum = hidden.new_zeros((n_atoms, self.angular_channels, 3))
             vector_sum.scatter_add_(
                 0,
                 center.view(-1, 1, 1).expand_as(edge_vectors),
@@ -232,11 +232,11 @@ class EuropeBlock(MessageBlock):
 
     def __init__(self, *, l_max: int, **message_params):
         super().__init__(**message_params)
-        if self.vector_channels <= 0 or l_max <= 0:
+        if self.angular_channels <= 0 or l_max <= 0:
             raise ValueError("Europe requires positive angular channels and l_max.")
         self.l_max = int(l_max)
         self.l1_scale = math.sqrt(C3B_VALUES[0])
-        channels = self.vector_channels
+        channels = self.angular_channels
         message_dim = self.group_gate.in_features
         # One transport gate per order. Moon already supplies l=1 injection.
         self.direction_gates = nn.Linear(
@@ -278,7 +278,7 @@ class EuropeBlock(MessageBlock):
                 [edge_hidden, *center_probes, *neighbor_probes], dim=-1
             )
             gates = self.direction_gates(gate_input).tanh().reshape(
-                center.numel(), 2 * self.l_max - 1, self.vector_channels
+                center.numel(), 2 * self.l_max - 1, self.angular_channels
             )
 
             updated = []

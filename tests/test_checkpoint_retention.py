@@ -28,10 +28,15 @@ class CheckpointRetentionTests(unittest.TestCase):
         path.mkdir()
         config = f"""\
 [model]
-plugin = "rune.nep"
+plugin = "rune.potential"
 [model.params]
 elements = ["H"]
-hidden_dims = [4]
+hidden_dim = 8
+ffn_dim = 8
+blocks = 1
+state_l_max = 0
+message_layers = 0
+angular_channels = 2
 rcut_radial = 3.0
 rcut_angular = 3.0
 n_max_radial = 1

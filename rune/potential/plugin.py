@@ -5,57 +5,21 @@ from typing import Any, Mapping
 
 from ase.data import atomic_numbers
 
-from .architecture import normalize_interaction_params
+from .architecture import (
+    DESCRIPTOR_DEFAULTS,
+    DESCRIPTOR_SIZES,
+    NETWORK_DEFAULTS,
+    validate_interaction_params,
+)
 from .model import Mobius
 
 
 PLUGIN_NAME = "mobius-force-field"
 
 
-_DESCRIPTOR_DEFAULTS: dict[str, Any] = {
-    "rcut_radial": 8.0,
-    "rcut_angular": 4.0,
-    "n_max_radial": 4,
-    "n_max_angular": 4,
-    "basis_size_radial": 8,
-    "basis_size_angular": 8,
-    "l_max": 4,
-    "l_max_4body": 2,
-    "l_max_5body": 0,
-    "has_q_112": 0,
-    "has_q_123": 0,
-    "has_q_233": 0,
-    "has_q_134": 0,
-    "max_neighbors_radial": 100,
-    "max_neighbors_angular": 30,
-    "zbl": None,
-}
-
-
-_DEFAULTS = {
-    "hidden_dim": 96,
-    "blocks": 3,
-    "ffn_dim": 192,
-    "activation": "silu",
-    "message_layers": 2,
-    "message_dim": 64,
-    "pair_dim": 16,
-    "message_groups": 8,
-    "message_basis_size": None,
-    "message_cutoff": None,
-    "state_l_max": 0,
-    "angular_channels": 8,
-    "eq_kernel_version": None,
-    "norm_eps": 1.0e-8,
-}
-
-
 def resolve_params(values: dict) -> dict:
-    resolved = _resolve_descriptor_config(
-        normalize_interaction_params(values), extra_defaults=_DEFAULTS
-    )
-    if resolved["eq_kernel_version"] is None:
-        del resolved["eq_kernel_version"]
+    resolved = _resolve_descriptor_config(values)
+    validate_interaction_params(resolved)
     for name in ("hidden_dim", "ffn_dim", "message_dim", "pair_dim", "message_groups"):
         if (
             not isinstance(resolved[name], int)
@@ -65,9 +29,7 @@ def resolve_params(values: dict) -> dict:
             raise ValueError(f"{name} must be a positive integer.")
     if type(resolved["blocks"]) is not int or resolved["blocks"] < 0:
         raise ValueError("blocks must be a nonnegative integer.")
-    if (resolved["message_layers"] or not resolved["state_l_max"]) and (
-        resolved["hidden_dim"] % resolved["message_groups"] != 0
-    ):
+    if resolved["message_layers"] and resolved["hidden_dim"] % resolved["message_groups"] != 0:
         raise ValueError("hidden_dim must be divisible by message_groups.")
     if resolved["message_basis_size"] is None:
         resolved["message_basis_size"] = resolved["k_max_radial"]
@@ -131,17 +93,12 @@ def export_model(model, path):
     return write_model(model, path)
 
 
-def _resolve_descriptor_config(
-    params: Mapping[str, Any],
-    *,
-    extra_defaults: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
+def _resolve_descriptor_config(params: Mapping[str, Any]) -> dict[str, Any]:
     """Resolve Möbius-owned invariant-descriptor fields."""
 
     if not isinstance(params, Mapping):
         raise TypeError("Model params must be a TOML table.")
-    defaults = dict(_DESCRIPTOR_DEFAULTS)
-    defaults.update(dict(extra_defaults or {}))
+    defaults = {**DESCRIPTOR_DEFAULTS, **NETWORK_DEFAULTS}
     unknown = sorted(set(params) - set(defaults) - {"elements"})
     if unknown:
         raise ValueError(f"Unknown model parameter(s): {', '.join(unknown)}")
@@ -170,10 +127,7 @@ def _resolve_descriptor_config(
         ):
             raise ValueError(f"{name} must be positive.")
     for name in (
-        "n_max_radial",
-        "n_max_angular",
-        "basis_size_radial",
-        "basis_size_angular",
+        *DESCRIPTOR_SIZES,
         "l_max",
         "max_neighbors_radial",
         "max_neighbors_angular",
@@ -191,10 +145,7 @@ def _resolve_descriptor_config(
         "elements": list(elements),
         "rcut_radial": float(values["rcut_radial"]),
         "rcut_angular": float(values["rcut_angular"]),
-        "n_desc_radial": int(values["n_max_radial"]) + 1,
-        "n_desc_angular": int(values["n_max_angular"]) + 1,
-        "k_max_radial": int(values["basis_size_radial"]) + 1,
-        "k_max_angular": int(values["basis_size_angular"]) + 1,
+        **{dimension: values[name] + 1 for name, dimension in DESCRIPTOR_SIZES.items()},
         "l_max": int(values["l_max"]),
         "l_max_4body": int(values["l_max_4body"]),
         "l_max_5body": int(values["l_max_5body"]),
@@ -207,7 +158,7 @@ def _resolve_descriptor_config(
         "max_neighbors_radial": int(values["max_neighbors_radial"]),
         "max_neighbors_angular": int(values["max_neighbors_angular"]),
         "n_types": len(elements),
-        **{name: _copy_config_value(values[name]) for name in (extra_defaults or {})},
+        **{name: _copy_config_value(values[name]) for name in NETWORK_DEFAULTS},
         **(
             {"zbl": _copy_config_value(values["zbl"])}
             if values["zbl"] is not None

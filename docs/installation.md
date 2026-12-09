@@ -3,9 +3,7 @@
 [Documentation](README.md) · [Use a model](inference.md)
 
 RUNE requires Python 3.10 or newer. Installation includes PyTorch, NumPy, ASE,
-and tomli on Python 3.10. The three trained Möbius models and their training
-configurations live under `models/` in the repository; they are not included in
-the installed wheel. Run the commands and examples below from the project root.
+and tomli on Python 3.10. Run the commands and examples below from the project root.
 
 ## Set up the environment
 
@@ -44,15 +42,15 @@ inference uses the separate CUDA build described in
 
 ## First prediction
 
-The model files are already in the checkout. Create a silicon cell with ASE
-and evaluate it with the EQ model:
+After [training a model](training.md) that includes Si, create a silicon cell
+with ASE and evaluate it using the saved checkpoint.
 
 ```python
 from ase.build import bulk
-from rune.mobius.plugin import build_calculator
+from rune.potential.plugin import build_calculator
 
 atoms = bulk("Si", "diamond", a=5.43, cubic=True)
-atoms.calc = build_calculator("models/mobius-oam-eq/model.pt", device="cpu")
+atoms.calc = build_calculator("runs/my-model/checkpoints/best.pt", device="cpu")
 
 print("Energy (eV):", atoms.get_potential_energy())
 print("Forces (eV/Å):", atoms.get_forces())
@@ -73,5 +71,5 @@ python -m unittest discover -s tests -v
 
 Native integration tests require a separately built GPUMD binary selected by
 `RUNE_GPUMD_BINARY`. CPU-only environments skip those tests. Validation and
-benchmark results are discussed in the [technical report](../paper/paper.md).
+benchmark results are discussed in the [technical report](paper.pdf).
 See [training](training.md) for training and continuation instructions.

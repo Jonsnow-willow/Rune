@@ -26,22 +26,22 @@ class FinetuneTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
-    def make_run(self, name, model="nep", *, checkpoint=None, epochs=1):
+    def make_run(self, name, *, state_l_max=0, checkpoint=None, epochs=1):
         path = self.root / name
         path.mkdir()
-        network = 'hidden_dims = [4]' if model == "nep" else '''hidden_dim = 8
+        config = f'''[model]
+plugin = "rune.potential"
+[model.params]
+elements = ["H"]
+hidden_dim = 8
 blocks = 1
 ffn_dim = 16
 message_layers = 1
 message_dim = 4
 pair_dim = 4
 message_groups = 2
-vector_channels = 2'''
-        config = f'''[model]
-plugin = "rune.{model}"
-[model.params]
-elements = ["H"]
-{network}
+angular_channels = 2
+state_l_max = {state_l_max}
 rcut_radial = 3.0
 rcut_angular = 3.0
 n_max_radial = 1
@@ -81,16 +81,16 @@ gradient_accumulation_steps = 2
         with redirect_stdout(io.StringIO()):
             main([str(arg) for arg in args])
 
-    def test_weights_only_initialization_and_epoch_resume_for_both_models(self):
-        for model in ("nep", "mobius"):
-            with self.subTest(model=model):
-                source = self.make_run(f"source-{model}", model, epochs=2)
+    def test_weights_only_initialization_and_epoch_resume(self):
+        for order in (0, 2):
+            with self.subTest(state_l_max=order):
+                source = self.make_run(f"source-{order}", state_l_max=order, epochs=2)
                 self.run_cli("train", source)
                 checkpoint_path = source / "checkpoints" / "last.pt"
                 original_bytes = checkpoint_path.read_bytes()
                 original = read_checkpoint(checkpoint_path)
                 self.assertTrue(original["optimizer_state_dict"]["state"])
-                target = self.make_run(f"fine-{model}", model, checkpoint=checkpoint_path)
+                target = self.make_run(f"fine-{order}", state_l_max=order, checkpoint=checkpoint_path)
                 config = load_config(target)
                 before = copy.deepcopy(config)
                 plugin = load_plugin(config["model"]["plugin"])
@@ -135,11 +135,6 @@ gradient_accumulation_steps = 2
                 self.assertFalse(resumed["run_config"]["runtime"]["resume_model_only"])
                 self.assertEqual({int(state["step"]) for state in resumed["optimizer_state_dict"]["state"].values()}, {4})
                 self.assertEqual(checkpoint_path.read_bytes(), original_bytes)
-                if model == "nep":
-                    exported = plugin.load_model(target / "exports" / "nep.txt")
-                    actual = plugin.load_model(target / "checkpoints" / "last.pt")
-                    for name, value in actual.state_dict().items():
-                        torch.testing.assert_close(exported.state_dict()[name], value)
                 with self.assertRaisesRegex(FileExistsError, "new run directory"):
                     self.run_cli("finetune", target)
 

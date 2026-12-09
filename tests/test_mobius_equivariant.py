@@ -16,9 +16,8 @@ import unittest
 
 import torch
 
-from rune.mobius.model import Mobius
-from rune.mobius.plugin import PLUGIN_NAME, load_model, resolve_params
-from rune.runtime.checkpoint import Checkpoint, read_checkpoint
+from rune.potential.model import Mobius
+from rune.potential.plugin import PLUGIN_NAME, load_model, resolve_params
 
 
 def _device():
@@ -37,13 +36,11 @@ def _params(**changes):
         "blocks": 1,
         "ffn_dim": 12,
         "message_layers": 2,
-        "message_mode": "equivariant",
+        "state_l_max": 4,
         "message_dim": 8,
         "message_groups": 2,
         "pair_dim": 3,
-        "vector_channels": 2,
-        "equivariant_channels": 3,
-        "equivariant_l_max": None,
+        "angular_channels": 3,
         "message_basis_size": 3,
         "rcut_radial": 4.8,
         "rcut_angular": 4.4,
@@ -55,9 +52,6 @@ def _params(**changes):
         "l_max_4body": 2,
     }
     values.update(changes)
-    if values["message_mode"] == "scalar":
-        values.pop("equivariant_channels")
-        values.pop("equivariant_l_max")
     return resolve_params(values)
 
 
@@ -223,7 +217,7 @@ def _without_angular_neighbors(batch):
 def _check_analytical_derivatives_match_complete_geometry_graph(
     device, order, *, empty_angular=False, **changes
 ):
-    model = _model(device, equivariant_l_max=order, **changes).eval()
+    model = _model(device, state_l_max=order, **changes).eval()
     batch = _batch(device)
     if empty_angular:
         batch = _without_angular_neighbors(batch)
@@ -236,7 +230,7 @@ def _check_analytical_derivatives_match_complete_geometry_graph(
 def _check_force_loss_parameter_gradients_match_complete_geometry_graph(
     device, *, empty_angular=False, **changes
 ):
-    settings = {"l_max": 2, "equivariant_l_max": 2, **changes}
+    settings = {"l_max": 2, "state_l_max": 2, **changes}
     model = _model(device, **settings).train()
     reference_model = copy.deepcopy(model)
     batch = _batch(device)
@@ -321,7 +315,7 @@ def _check_inference_gradient_context_and_output_flags(device):
 
 
 def _check_empty_neighbors_keep_training_parameters_in_graph(device):
-    model = _model(device, l_max=2, equivariant_l_max=2).train()
+    model = _model(device, l_max=2, state_l_max=2).train()
     result = model(_batch(device, empty=True))
     loss = result["energy"].square().sum() + result["forces"].square().sum()
     loss = loss + result["virial"].square().sum()
@@ -334,46 +328,20 @@ def _check_empty_neighbors_keep_training_parameters_in_graph(device):
     assert torch.count_nonzero(result["virial"]).item() == 0
 
 
-def _check_old_scalar_parameters_and_checkpoint_keys_still_work(device, layers):
-    model = _model(device, message_mode="scalar", message_layers=layers).eval()
-    old_params = dict(model.params)
-    old_params.pop("state_l_max")
-    old_params["vector_channels"] = old_params.pop("angular_channels")
-    restored = Mobius(old_params).to(device=device, dtype=torch.float64).eval()
-    restored.load_state_dict(model.state_dict(), strict=True)
-    _assert_identical_state_dict(restored, model)
-    assert not any("equivariant" in name for name in model.state_dict())
-    batch = _batch(device)
-    original = model(batch)
-    repeated = model(batch)
-    result = restored(batch)
-    for key in ("energy", "forces", "virial"):
-        _assert_same_prediction(repeated[key], original[key])
-        _assert_same_prediction(result[key], original[key])
-
-
 def _check_equivariant_checkpoint_roundtrip(device, tmp_path):
-    # Exercise the float32 precision used by the archived OAM checkpoints.
     model = _model(device).float().eval()
     path = tmp_path / "equivariant.pt"
-    legacy_params = dict(model.params)
-    legacy_params.pop("eq_kernel_version")
-    legacy_params["equivariant_l_max"] = legacy_params.pop("state_l_max")
-    legacy_params["equivariant_channels"] = legacy_params.pop("angular_channels")
-    legacy_params.update(message_mode="equivariant", vector_channels=2)
     torch.save(
         {
             "plugin": {"name": PLUGIN_NAME},
-            "model_params": legacy_params,
+            "model_params": model.params,
             "model_state_dict": model.state_dict(),
         },
         path,
     )
     restored = load_model(path, device=device).eval()
-    assert restored.params["eq_kernel_version"] == 1
     assert restored.params["state_l_max"] == 4
     assert restored.params["angular_channels"] == 3
-    assert "message_mode" not in restored.params
     _assert_identical_state_dict(restored, model)
     batch = _batch(device, dtype=torch.float32)
     original = model(batch)
@@ -417,7 +385,7 @@ class MobiusEquivariantTests(unittest.TestCase):
             {},
             {"empty_angular": True},
             {
-                "l_max": 4, "equivariant_l_max": 4, "l_max_5body": 1,
+                "l_max": 4, "state_l_max": 4, "l_max_5body": 1,
                 "has_q_112": 1, "has_q_123": 1, "has_q_233": 1, "has_q_134": 1,
             },
         ]
@@ -436,62 +404,23 @@ class MobiusEquivariantTests(unittest.TestCase):
     def test_empty_neighbors_keep_training_parameters_in_graph(self):
         _check_empty_neighbors_keep_training_parameters_in_graph(self.device)
 
-    def test_old_scalar_parameters_and_checkpoint_keys_still_work(self):
-        for layers in (0, 2):
-            with self.subTest(message_layers=layers):
-                _check_old_scalar_parameters_and_checkpoint_keys_still_work(
-                    self.device, layers
-                )
-
     def test_equivariant_checkpoint_roundtrip(self):
         with tempfile.TemporaryDirectory() as temporary:
             _check_equivariant_checkpoint_roundtrip(self.device, Path(temporary))
 
-    def test_legacy_eq_checkpoint_recipe_retains_kernel_and_strict_identity(self):
-        recipe = dict(elements=["H"], hidden_dim=8, message_mode="equivariant",
-                      equivariant_channels=3, vector_channels=8)
-        config = {"model": {"plugin": "rune.mobius", "params": recipe}}
-        identity = {"name": PLUGIN_NAME, "reference": "rune.mobius"}
-        params = resolve_params(recipe)
-        model = Mobius(params)
-        with tempfile.TemporaryDirectory() as temporary:
-            writer = Checkpoint(temporary, config, identity, params)
-            path = writer.save("old-eq.pt", model, None, 1, 0.)
-            saved = read_checkpoint(path)
-            self.assertEqual(saved["model_params"], params)
-            saved_recipe = saved["run_config"]["model"]["params"]
-            self.assertEqual(saved_recipe["eq_kernel_version"], 1)
-            self.assertEqual(resolve_params(saved_recipe), params)
-            self.assertNotIn("message_mode", saved_recipe)
-            self.assertIn("message_mode", recipe)
-
-            shared = dict(params)
-            del shared["eq_kernel_version"]
-            reader = Checkpoint(temporary, config, identity, shared)
-            with self.assertRaisesRegex(ValueError, "resolved model parameters differ"):
-                reader.load(path, Mobius(shared), set_rng=False)
-
     def test_equivariant_configuration_validation(self):
         cases = [
-            ({"message_mode": "unknown"}, "message_mode"),
-            ({"message_layers": 0}, "message_layers"),
-            ({"eq_kernel_version": 3}, "eq_kernel_version"),
-            ({"message_mode": "scalar", "eq_kernel_version": 2}, "eq_kernel_version"),
-            ({"message_mode": "local_equivariant", "message_layers": 0, "eq_kernel_version": 1},
-             "eq_kernel_version"),
-            ({"equivariant_channels": 0}, "equivariant_channels"),
-            ({"equivariant_channels": True}, "equivariant_channels"),
-            ({"equivariant_l_max": 0}, "equivariant_l_max"),
-            ({"equivariant_l_max": 5}, "equivariant_l_max"),
-            ({"equivariant_l_max": 1.5}, "equivariant_l_max"),
-            ({"l_max": 9, "equivariant_l_max": 8}, "l_max"),
+            ({"message_layers": -1}, "message_layers"),
+            ({"angular_channels": 0}, "angular_channels"),
+            ({"angular_channels": True}, "angular_channels"),
+            ({"state_l_max": -1}, "state_l_max"),
+            ({"state_l_max": 5}, "state_l_max"),
+            ({"state_l_max": 1.5}, "state_l_max"),
+            ({"l_max": 9}, "l_max"),
         ]
         for changes, field in cases:
             with self.subTest(**changes), self.assertRaisesRegex(ValueError, field):
                 _params(**changes)
-
-    def test_direction_order_defaults_to_descriptor_order(self):
-        self.assertEqual(_params(l_max=3)["state_l_max"], 3)
 
 
 if __name__ == "__main__":

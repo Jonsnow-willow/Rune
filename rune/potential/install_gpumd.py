@@ -1,6 +1,6 @@
 """Add the optional native Möbius evaluator to a separate GPUMD source copy.
 
-Usage: python -m rune.mobius.install_gpumd /path/to/GPUMD-copy
+Usage: python -m rune.potential.install_gpumd /path/to/GPUMD-copy
 Then configure that copy with ``-DGPUMD_MOBIUS=ON``. This command neither
 builds nor replaces an installed GPUMD executable.
 """

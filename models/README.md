@@ -20,31 +20,13 @@ within each block. EQ carries angular directional state between message blocks.
 The models differ in capacity and training schedule; their results do not isolate
 an architectural effect. See the [architecture documentation](../docs/architecture.md).
 
-## Predict
+## Archive status
 
-After [installing RUNE](../README.md), run from the repository root:
-
-```python
-from ase.io import read
-from rune.mobius.plugin import build_calculator
-
-atoms = read("models/example.extxyz", index=0)
-atoms.calc = build_calculator("models/mobius-oam-eq/model.pt", device="cpu")
-print("Energy (eV):", atoms.get_potential_energy())
-print("Forces (eV/angstrom):", atoms.get_forces())
-print("Stress (eV/angstrom^3):", atoms.get_stress())
-```
-
-Replace `eq` with `loc` or `mp` to use another model. [example.extxyz](example.extxyz)
-contains three synthetic fixtures for checking interfaces; it is not a scientific
-test dataset. The model cards give Python and native deployment usage.
-
-The distributed weights retain all learned prediction parameters from the
-selected epoch-1 checkpoints. They support inference and initialization of a
-new fine-tuning stage; optimizer, scheduler and RNG state are omitted. They do
-not support exact resumption of the original training run. For GPUMD, generate
-`mobius.txt` from `model.pt` and compile GPUMD with the Möbius CUDA adapter as
-described in the [deployment guide](../docs/deployment.md).
+These weights and their TOML recipes use the historical format. The Local and
+MP checkpoints require migration for use with `rune.potential`. The archived
+EQ model uses a retired message kernel. Its metrics describe that model alone.
+For results from a current training run, use the [inference guide](../docs/inference.md)
+or the [native deployment guide](../docs/deployment.md).
 
 ## Elements
 

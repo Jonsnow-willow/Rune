@@ -96,8 +96,6 @@ def export_data(model):
         zbl_enabled=int(model.zbl is not None),
         zbl_flexible=int(model.zbl is not None and model.zbl.flexible),
     )
-    if model.uses_legacy_eq:
-        ints["eq_kernel_version"] = 1
     reals = {name: float(params[name]) for name in
              ("rcut_radial", "rcut_angular", "message_cutoff", "norm_eps")}
     reals.update(zbl_rc_inner=model.zbl.rc_inner if model.zbl else 0.0,

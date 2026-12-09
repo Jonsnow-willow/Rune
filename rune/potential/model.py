@@ -6,9 +6,9 @@ import torch
 import torch.nn as nn
 from ase.data import atomic_numbers
 
-from .architecture import normalize_interaction_params
+from .architecture import validate_interaction_params
 from .descriptor import Descriptor
-from .equivariant import DirectionEncoder, EquivariantBlock, LocalEquivariantUpdate
+from .equivariant import DirectionEncoder, LocalEquivariantUpdate
 from .layers import ElementwiseLinearHead, RMSNorm, ResidualBlock
 from .message import EuropeBlock, MessageBlock
 from .zbl import ZBLRepulsion
@@ -75,11 +75,11 @@ class Mobius(nn.Module):
     """
 
     model_family = "mobius"
-    normalize_checkpoint_params = staticmethod(normalize_interaction_params)
 
     def __init__(self, params: dict):
         super().__init__()
-        self.params = normalize_interaction_params(params)
+        validate_interaction_params(params)
+        self.params = dict(params)
         self.elements = list(self.params["elements"])
         if not self.elements:
             raise ValueError("Mobius requires a non-empty elements list.")
@@ -107,10 +107,6 @@ class Mobius(nn.Module):
         self.angular_channels = self.params["angular_channels"]
         self.message_layers = self.params["message_layers"]
         self.uses_angular_state = self.state_l_max > 0
-        self.uses_legacy_eq = self.params.get("eq_kernel_version") == 1
-        self.uses_shared_equivariant_messages = (
-            self.uses_angular_state and self.message_layers > 0 and not self.uses_legacy_eq
-        )
         self.message_dim = int(self.params.get("message_dim", self.hidden_dim))
         self.pair_dim = int(self.params.get("pair_dim", 16))
         self.message_groups = int(self.params.get("message_groups", 8))
@@ -211,38 +207,28 @@ class Mobius(nn.Module):
             self.direction_encoder = DirectionEncoder(
                 self.n_desc_angular, self.angular_channels, self.state_l_max
             )
-        if self.uses_shared_equivariant_messages:
+        if self.uses_angular_state and self.message_layers:
             self.message_blocks = nn.ModuleList(
                 EuropeBlock(
                     **message_params,
-                    vector_channels=self.angular_channels,
-                    l_max=self.state_l_max,
-                )
-                for _ in range(self.message_layers)
-            )
-        elif self.uses_legacy_eq:
-            self.message_blocks = nn.ModuleList(
-                EquivariantBlock(
-                    **message_params,
-                    equivariant_channels=self.angular_channels,
+                    angular_channels=self.angular_channels,
                     l_max=self.state_l_max,
                 )
                 for _ in range(self.message_layers)
             )
         else:
             self.message_blocks = nn.ModuleList(
-                MessageBlock(**message_params, vector_channels=self.angular_channels)
+                MessageBlock(**message_params, angular_channels=self.angular_channels)
                 for _ in range(self.message_layers)
             )
-        if self.uses_angular_state and not self.uses_legacy_eq:
+        if self.uses_angular_state:
             self.local_equivariant_update = LocalEquivariantUpdate(
                 hidden_dim=self.hidden_dim,
                 message_dim=self.message_dim,
-                equivariant_channels=self.angular_channels,
+                angular_channels=self.angular_channels,
                 l_max=self.state_l_max,
                 activation=self.activation,
             )
-        # Preserve registration order for historical optimizer-state resumes.
         self.output_norm = output_norm
         # Public name: these are genuinely element-specific, but only the
         # lightweight readout is separate; the expensive representation is shared.
@@ -261,18 +247,11 @@ class Mobius(nn.Module):
                 "evaluates ZBL on the radial neighbor list."
             )
 
-    @property
-    def message_mode(self) -> str:
-        """Historical display name for callers that inspect an instantiated model."""
-        if self.state_l_max == 0:
-            return "scalar"
-        return "equivariant" if self.message_layers else "local_equivariant"
-
     def restrict_europe(
         self, *, angular_state: bool = True, messages: bool = True
     ) -> Mobius:
         """Copy Europe's enabled subgraph and its trained parameters and buffers."""
-        if not self.uses_shared_equivariant_messages:
+        if not self.uses_angular_state or not self.message_layers:
             raise ValueError("restrict_europe requires a full two-axis Europe model.")
         params = dict(self.params)
         if not angular_state:
@@ -309,10 +288,9 @@ class Mobius(nn.Module):
             direction = self.direction_encoder(
                 angular.normalized_moments(moments, self.state_l_max)
             )
-            if not self.uses_legacy_eq:
-                hidden = self.local_equivariant_update(hidden, direction)
-                if not self.message_layers:
-                    return hidden
+            hidden = self.local_equivariant_update(hidden, direction)
+            if not self.message_layers:
+                return hidden
             harmonics = angular.normalized_basis(edge_vectors, self.state_l_max)
             for message_block in self.message_blocks:
                 hidden, direction = message_block(

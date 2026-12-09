@@ -25,32 +25,26 @@ from ase.io import write
 from ase.neighborlist import neighbor_list
 import torch
 
-from rune.mobius.export import export_model
-from rune.mobius.install_gpumd import install_gpumd
-from rune.mobius.model import Mobius
-from rune.mobius.plugin import load_model, resolve_params
+from rune.potential.export import export_model
+from rune.potential.install_gpumd import install_gpumd
+from rune.potential.model import Mobius
+from rune.potential.plugin import load_model, resolve_params
 
 
-MODES = ("local", "local_equivariant", "scalar", "equivariant", "europe")
+ARCHITECTURES = {"earth": (0, 0), "mars": (4, 0), "moon": (0, 2), "europe": (4, 2)}
 
 
 def model_for(mode, **changes):
-    layers = 0 if mode in ("local", "local_equivariant") else 2
+    state_order, layers = ARCHITECTURES[mode]
     config = dict(elements=["Fe", "C"], hidden_dim=8, ffn_dim=12, blocks=1,
                   message_layers=layers, message_dim=8,
-                  message_groups=2, pair_dim=3, vector_channels=2,
+                  message_groups=2, pair_dim=3, state_l_max=state_order, angular_channels=3,
                   message_basis_size=3, rcut_radial=3.8, rcut_angular=3.5,
                   n_max_radial=1, n_max_angular=1,
                   basis_size_radial=2, basis_size_angular=2,
                   l_max=4, l_max_4body=2, l_max_5body=1,
                   has_q_112=1, has_q_123=1, has_q_233=1, has_q_134=1,
                   max_neighbors_radial=128, max_neighbors_angular=128)
-    if mode in ("equivariant", "local_equivariant"):
-        config.update(message_mode=mode, equivariant_channels=3,
-                      equivariant_l_max=4)
-    elif mode == "europe":
-        config.pop("vector_channels")
-        config.update(state_l_max=4, angular_channels=3)
     config.update(changes)
     torch.manual_seed(20261021)
     model = Mobius(resolve_params(config)).double().eval()
@@ -59,7 +53,7 @@ def model_for(mode, **changes):
 
 
 def exact_batch(atoms, params):
-    """Use float64 periodic shifts; the production ASE builder stores float32."""
+    """Build the periodic reference batch independently with float64 image shifts."""
     positions = np.asarray(atoms.positions, dtype=np.float64)
     batch = dict(positions=torch.tensor(positions),
                  types=torch.tensor([params["elements"].index(s) for s in atoms.symbols]),
@@ -207,7 +201,7 @@ class NativeGPUMDTests(unittest.TestCase):
                      cell=[[4.1,.1,.2],[.0,4.3,.1],[.1,.0,4.5]], pbc=True)
 
     def test_modes_triclinic_periodic_images(self):
-        for mode in MODES:
+        for mode in ARCHITECTURES:
             with self.subTest(mode=mode):
                 self.run_model(model_for(mode), self.small_atoms(), mode+"-small")
 
@@ -215,59 +209,56 @@ class NativeGPUMDTests(unittest.TestCase):
         atoms = Atoms("FeCFeCFeC", positions=[[.2,.3,.4],[19.2,.6,.4],[2.,1.,.7],
                       [8.,7.,9.],[9.8,7.2,8.1],[14.,14.,14.]],
                       cell=[[20.,.2,.4],[0.,20.5,.3],[.2,0.,21.]], pbc=True)
-        for mode in MODES:
+        for mode in ARCHITECTURES:
             with self.subTest(mode=mode):
                 self.run_model(model_for(mode), atoms, mode+"-large")
 
     def test_empty_edges_and_runtime_model_dimensions(self):
         atoms = Atoms("FeC", positions=[[2.,2.,2.],[12.,12.,12.]], cell=[30.,30.,30.], pbc=True)
-        for mode in MODES:
+        for mode in ARCHITECTURES:
             with self.subTest(mode=mode):
                 model = model_for(mode, hidden_dim=16, ffn_dim=24, message_dim=12,
                                   blocks=2, activation="tanh")
                 self.run_model(model, atoms, mode+"-empty")
 
     def test_angular_cutoff_above_radial_and_zbl(self):
-        for mode in ("equivariant", "local_equivariant"):
+        for mode in ("europe", "mars"):
             with self.subTest(mode=mode):
                 model = model_for(mode, rcut_radial=3., rcut_angular=4.2,
-                                  zbl=[.8,2.8], equivariant_l_max=2)
+                                  zbl=[.8,2.8], state_l_max=2)
                 self.run_model(model, self.small_atoms(), mode+"-angular-zbl")
 
     def test_europe_first_order_only(self):
         model = model_for("europe", state_l_max=1, rcut_radial=3., rcut_angular=4.2)
         self.run_model(model, self.small_atoms(), "europe-l1")
 
-    def test_historical_wire_formats(self):
-        def old_header(text, schema, mode):
-            header, payload = text.split("\nreals ", 1)
-            signature, _, _, *rows = header.splitlines()
-            ints = dict(row.split() for row in rows)
-            width = ints.pop("angular_channels")
-            order = ints.pop("state_l_max")
-            ints.pop("eq_kernel_version", None)
-            ints.update(message_mode=mode, vector_channels=width,
-                        equivariant_channels=width, equivariant_l_max=order)
-            lines = [signature, f"schema {schema}", f"ints {len(ints)}"]
-            lines.extend(f"{key} {value}" for key, value in ints.items())
-            return "\n".join(lines) + "\nreals " + payload
-
-        cases = ((1, 0, "local"), (1, 0, "scalar"), (1, 2, "local_equivariant"),
-                 (1, 1, "equivariant"), (1, 3, "europe"), (2, 1, "europe"))
-        for schema, mode, variant in cases:
-            with self.subTest(schema=schema, mode=mode, variant=variant):
-                self.run_model(
-                    model_for(variant), self.small_atoms(), f"schema-{schema}-{variant}",
-                    edit_model_text=lambda text: old_header(text, schema, mode),
+    def test_rejects_unsupported_native_formats(self):
+        model = model_for("europe")
+        for schema in (1, 2):
+            with self.subTest(schema=schema):
+                output = self.run_model(
+                    model, self.small_atoms(), f"unsupported-schema-{schema}", expect_failure=True,
+                    edit_model_text=lambda text: text.replace("schema 3\n", f"schema {schema}\n"),
                 )
+                self.assertIn("unsupported native schema", output)
+
+        def add_kernel_marker(text):
+            lines = text.splitlines(keepends=True)
+            fields = int(lines[2].split()[1])
+            lines[2:3] = [f"ints {fields+1}\n", "eq_kernel_version 1\n"]
+            return "".join(lines)
+
+        output = self.run_model(model, self.small_atoms(), "unsupported-kernel-marker",
+                                expect_failure=True, edit_model_text=add_kernel_marker)
+        self.assertIn("unsupported integer field: eq_kernel_version", output)
 
     def test_short_nve_matches_reference_each_step(self):
-        for mode in MODES:
+        for mode in ARCHITECTURES:
             with self.subTest(mode=mode):
                 self.run_model(model_for(mode), self.small_atoms(), mode+"-nve", steps=10)
 
     def test_non_warp_aligned_network_channels(self):
-        for mode in MODES:
+        for mode in ARCHITECTURES:
             with self.subTest(mode=mode):
                 self.run_model(model_for(mode, hidden_dim=36, ffn_dim=53,
                     message_dim=15, message_groups=3, blocks=2),
@@ -276,8 +267,8 @@ class NativeGPUMDTests(unittest.TestCase):
     def test_descriptor_derivatives_across_angular_orders(self):
         for order in (1, 2, 6, 8):
             with self.subTest(order=order):
-                model = model_for("equivariant", l_max=order,
-                    equivariant_l_max=min(order, 3),
+                model = model_for("europe", l_max=order,
+                    state_l_max=min(order, 3),
                     l_max_4body=2 if order >= 2 else 0,
                     has_q_112=int(order >= 2), has_q_123=int(order >= 3),
                     has_q_233=int(order >= 3), has_q_134=int(order >= 4))
@@ -288,7 +279,7 @@ class NativeGPUMDTests(unittest.TestCase):
         # recurrences in the same FP64 energy/force/virial reference check.
         for channels in (2, 3, 5, 17, 33):
             with self.subTest(channels=channels):
-                model = model_for("local", n_max_radial=channels-1,
+                model = model_for("earth", n_max_radial=channels-1,
                     n_max_angular=channels-1, basis_size_radial=20,
                     basis_size_angular=18)
                 self.run_model(model, self.small_atoms(), f"radial-channels-{channels}")
@@ -299,7 +290,7 @@ class NativeGPUMDTests(unittest.TestCase):
         # while radial/message edges must change from absent to present.
         atoms = Atoms("FeC", positions=[[15.,15.,15.], [19.2,15.,15.]],
                       cell=[40.,40.,40.], pbc=True)
-        for mode in MODES:
+        for mode in ARCHITECTURES:
             with self.subTest(mode=mode):
                 model = model_for(mode)
                 frames = []
@@ -318,7 +309,7 @@ class NativeGPUMDTests(unittest.TestCase):
         atoms = Atoms("FeCFe", positions=[[15.,15.,15.], [20.,15.,15.], [25.,16.3,15.]],
                       cell=[40.,40.,40.], pbc=True)
         velocities = [[0.,0.,0.], [0.,0.,0.], [-30.,0.,0.]]
-        for mode in MODES:
+        for mode in ARCHITECTURES:
             with self.subTest(mode=mode):
                 model = model_for(mode, blocks=2)
                 frames = []
@@ -336,58 +327,63 @@ class NativeGPUMDTests(unittest.TestCase):
     def test_mixed_pbc_and_additional_model_options(self):
         small = self.small_atoms()
         small.pbc = [True, False, True]
-        self.run_model(model_for("local", activation="gelu"), small, "mixed-small-gelu")
-        self.run_model(model_for("local_equivariant", activation="gelu"),
+        self.run_model(model_for("earth", activation="gelu"), small, "mixed-small-gelu")
+        self.run_model(model_for("mars", activation="gelu"),
                        small, "mixed-local-equivariant-gelu")
         large = self.small_atoms()
         large.set_cell([[20.,.2,.4],[0.,20.5,.3],[.2,0.,21.]])
         large.pbc = [True, False, True]
-        self.run_model(model_for("scalar", vector_channels=0), large, "mixed-large-vector0")
+        self.run_model(model_for("moon", angular_channels=0), large, "mixed-large-vector0")
         coefficients = [.18175,3.1998,.50986,.94229,.28022,.4029,.02817,.20162]
         zbl = dict(rc_inner=0., rc_outer=0., flexible=True,
                    parameters=[[.5,2.8,*coefficients]]*3)
-        self.run_model(model_for("equivariant", zbl=zbl), small, "flexible-zbl")
+        self.run_model(model_for("europe", zbl=zbl), small, "flexible-zbl")
 
     def test_heat_current_is_rejected_outside_local_mode(self):
-        for mode in ("scalar", "equivariant", "local_equivariant"):
+        for mode in ("moon", "europe", "mars"):
             with self.subTest(mode=mode):
                 output = self.run_model(model_for(mode), self.small_atoms(), mode+"-heat",
                     extra="compute_hnemd 1 0.001 0 0\n", expect_failure=True)
                 self.assertIn("support heat-current/HNEMD", output)
-        output = self.run_model(model_for("equivariant"),self.small_atoms(),"eq-compute-jp",
+        output = self.run_model(model_for("europe"),self.small_atoms(),"eq-compute-jp",
             extra="compute 1 1 jp\n",expect_failure=True)
         self.assertIn("support heat-current/HNEMD",output)
 
     def test_neighbor_capacity_is_rejected(self):
-        output = self.run_model(model_for("local",max_neighbors_radial=1),self.small_atoms(),
+        output = self.run_model(model_for("earth",max_neighbors_radial=1),self.small_atoms(),
                                 "neighbor-capacity",expect_failure=True)
         self.assertIn("neighbor capacity exceeded",output)
 
     def test_message_layers_require_message_weights(self):
         output = self.run_model(
-            model_for("local_equivariant"), self.small_atoms(), "local-equivariant-layers",
+            model_for("mars"), self.small_atoms(), "local-equivariant-layers",
             expect_failure=True,
             edit_model_text=lambda text: text.replace("\nmessage_layers 0\n", "\nmessage_layers 1\n"),
         )
         self.assertIn("missing or incorrectly shaped tensor 'message_blocks.0.", output)
 
-    @unittest.skipUnless(os.environ.get("RUNE_GPUMD_CHECKPOINT"),"No trained checkpoint selected")
     def test_trained_checkpoint_weights_and_runtime_dimensions(self):
-        model=load_model(os.environ["RUNE_GPUMD_CHECKPOINT"],device="cpu").double().eval()
-        self.run_model(model,self.small_atoms(),"trained-checkpoint")
+        from test_mobius_local_equivariant import train_potential_checkpoint
+
+        with run_directory("europe-training") as path:
+            checkpoint = train_potential_checkpoint(
+                path, message_layers=2, message_dim=11, message_groups=3, angular_channels=4,
+            )
+            model = load_model(checkpoint, device="cpu").double().eval()
+            self.run_model(model, self.small_atoms(), "trained-europe")
 
     def test_trained_local_equivariant_checkpoint(self):
-        from test_mobius_local_equivariant import train_local_equivariant_checkpoint
+        from test_mobius_local_equivariant import train_potential_checkpoint
 
         with run_directory("local-equivariant-training") as path:
-            checkpoint = train_local_equivariant_checkpoint(path)
+            checkpoint = train_potential_checkpoint(path)
             model = load_model(checkpoint, device="cpu").double().eval()
             self.run_model(model, self.small_atoms(), "trained-local-equivariant")
 
     def test_positions_outside_multiple_periods(self):
         atoms=Atoms("FeCFeC",positions=[[1.,1.,1.],[64.7,1.,1.],[8.,8.,8.],[-55.8,8.,8.]],
                     cell=[20.9,20.9,20.9],pbc=True)
-        self.run_model(model_for("equivariant"),atoms,"unwrapped-large")
+        self.run_model(model_for("europe"),atoms,"unwrapped-large")
 
     def test_existing_gpumd_lj_potential_still_runs(self):
         upstream = Path(os.environ["RUNE_GPUMD_BINARY"]).resolve().parents[1]

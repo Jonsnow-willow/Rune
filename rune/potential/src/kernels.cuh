@@ -200,7 +200,6 @@ struct Tensor {
   size_t size() const { return values.size(); }
 };
 struct Model {
-  int schema = 1;
   std::vector<std::string> elements;
   std::map<std::string, int> ints;
   std::map<std::string, double> reals;
@@ -209,8 +208,6 @@ struct Model {
   double r(const std::string& key) const { return reals.at(key); }
   const Tensor& t(const std::string& key) const { return tensors.at(key); }
   bool passes_angular_states() const { return i("state_l_max") > 0 && i("message_layers") > 0; }
-  bool uses_composed_eq() const { return passes_angular_states() && i("eq_kernel_version") == 2; }
-  bool uses_local_angular_update() const { return i("state_l_max") > 0 && i("eq_kernel_version") == 2; }
 };
 struct Edges {
   int atoms = 0, count = 0;

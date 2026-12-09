@@ -29,8 +29,8 @@ version = {attr = "rune.__version__"}
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["rune", "rune.*"]
-exclude = ["rune.mobius.src"]
+exclude = ["rune.potential.src"]
 namespaces = true
 
 [tool.setuptools.package-data]
-"rune.mobius" = ["src/*.cu", "src/*.cuh"]
+"rune.potential" = ["src/*.cu", "src/*.cuh"]

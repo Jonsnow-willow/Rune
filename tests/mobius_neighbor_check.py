@@ -117,13 +117,13 @@ def main():
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--prepare-only", action="store_true")
-    modes = ("local", "local_equivariant", "scalar", "equivariant")
+    modes = ("earth", "mars", "moon", "europe")
     parser.add_argument("--modes", nargs="+", choices=modes, default=modes)
     args = parser.parse_args()
     if not args.prepare_only and args.binary is None:
         parser.error("--binary is required unless --prepare-only is set")
     sys.path.insert(0, str(args.repo.resolve()))
-    from rune.mobius.export import export_model
+    from rune.potential.export import export_model
     spec = importlib.util.spec_from_file_location("mobius_gpumd_reference",
                                                  args.repo / "tests/test_mobius_gpumd.py")
     helpers = importlib.util.module_from_spec(spec)
