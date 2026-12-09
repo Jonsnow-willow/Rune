@@ -112,7 +112,51 @@ buffer values at their tensor precision, matching the parameters used in predict
 
 ## Möbius architectures
 
-For Möbius, select its plugin and add its network fields:
+Select the persistent angular order with `state_l_max` and the number of
+hidden-state exchanges with `message_layers` in `[model.params]`.
+
+| Model | `state_l_max` | `message_layers` | Angular information used |
+|---|---:|---:|---|
+| Earth | 0 | 0 | Local invariant descriptor |
+| Mars | positive | 0 | Local angular moments contracted into scalars |
+| Moon | 0 | positive | Transient vectors contracted within each block |
+| Europe | positive | positive | Local angular moments, Moon vectors and persistent angular states |
+
+For example, with `plugin = "rune.mobius"` in `[model]`, these settings build Europe:
+
+```toml
+[model.params]
+elements = ["Fe", "C"]
+state_l_max = 4
+angular_channels = 32
+message_layers = 2
+```
+
+`angular_channels` sets the common channel width (default 8). Moon can use
+zero channels for scalar-only messages. A positive `state_l_max` requires
+positive width and is limited by the descriptor's `l_max`. Setting the state
+order to zero preserves the descriptor's local angular invariants and Moon's
+transient vector branch. With the new axes, `vector_channels` and
+`equivariant_channels` are width aliases and must agree if supplied together.
+
+For a shared-weight comparison, load a full Europe checkpoint and restrict it
+in memory. Each result is an independent model, including its descriptor scaler.
+
+```python
+from rune.mobius.plugin import load_model
+
+europe = load_model("checkpoints/best.pt", device="cpu")
+earth = europe.restrict_europe(angular_state=False, messages=False)
+mars = europe.restrict_europe(messages=False)
+moon = europe.restrict_europe(angular_state=False)
+```
+
+### Existing configurations and checkpoints
+
+Configurations using only the historical fields retain their original model
+graph and checkpoint identity, including the earlier EQ kernel selected by
+`message_mode = "equivariant"`. Use the original recipe for checkpoint resume.
+The following examples show these historical configurations.
 
 ```toml
 [model]

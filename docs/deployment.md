@@ -35,11 +35,13 @@ the input and output paths:
 | Local EQ | A Local EQ training checkpoint | `runs/gpumd-local-eq/mobius.txt` |
 | MP | `models/mobius-oam-mp/model.pt` | `runs/gpumd-mp/mobius.txt` |
 | EQ | `models/mobius-oam-eq/model.pt` | `runs/gpumd-eq/mobius.txt` |
+| Europe | A two-axis Europe training checkpoint | `runs/gpumd-europe/mobius.txt` |
 
 The same API accepts a full Möbius training checkpoint, including one from
-your own fine-tuning run. Export preserves the model values. Local EQ uses a
-new mode in the same `mobius1` schema and requires an adapter that recognizes
-that mode.
+your own fine-tuning run. Export preserves the model values. For Europe,
+reinstall the adapter from this branch and rebuild GPUMD. Its `mobius1`
+reader accepts Europe (mode 3) alongside the earlier formats for Local/MP
+(mode 0), EQ (mode 1) and Local EQ (mode 2).
 
 ## Compile GPUMD with Möbius
 
@@ -61,7 +63,7 @@ GPUMD revision and deployment GPU:
 make -C runs/GPUMD/src -f makefile_mobius gpumd
 ```
 
-Local, Local EQ, MP and EQ use the same evaluator. It reads model dimensions
+All Möbius variants use the same evaluator. It reads model dimensions
 and weights from `mobius.txt` at runtime. The enabled build retains other
 potential types and uses FP64 arithmetic and cuBLAS for the Möbius evaluator.
 

@@ -17,6 +17,8 @@ def _model(**changes):
                   n_max_radial=1, n_max_angular=1, basis_size_radial=2,
                   basis_size_angular=2, l_max=4, l_max_4body=2, l_max_5body=1,
                   has_q_112=1, has_q_123=1, has_q_233=1, has_q_134=1)
+    if "state_l_max" in changes:
+        values.pop("vector_channels")
     values.update(changes)
     return build_model(resolve_params(values))
 
@@ -50,7 +52,7 @@ class NativeExportTests(unittest.TestCase):
     def test_export_preserves_all_weights_scaler_elements_and_zbl(self):
         flexible = dict(rc_inner=0.0, rc_outer=0.0, flexible=True,
                         parameters=[[0.5, 1.8, .18, 3.2, .51, .94, .28, .40, .03, .20]] * 3)
-        modes = {"local": 0, "scalar": 0, "equivariant": 1, "local_equivariant": 2}
+        modes = {"local": 0, "scalar": 0, "equivariant": 1, "local_equivariant": 2, "europe": 3}
         for mode, native_mode in modes.items():
             for dtype in (torch.float32, torch.float64):
                 for zbl in (None, [1.0, 2.0], flexible):
@@ -59,6 +61,8 @@ class NativeExportTests(unittest.TestCase):
                         changes = dict(message_layers=layers, zbl=zbl)
                         if mode in ("equivariant", "local_equivariant"):
                             changes.update(message_mode=mode, equivariant_channels=3)
+                        if mode == "europe":
+                            changes.update(state_l_max=4, angular_channels=2)
                         model = _model(**changes).to(dtype=dtype)
                         model.set_descriptor_scaler(torch.linspace(.4, 1.6, model.input_dim))
                         before = {key: value.clone() for key, value in model.state_dict().items()}

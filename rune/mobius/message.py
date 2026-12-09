@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 
-from .descriptor import chebyshev_basis
+from .descriptor import C3B_VALUES, chebyshev_basis
 from .layers import RMSNorm, activation_factory
 
 
@@ -122,14 +124,15 @@ class MessageBlock(nn.Module):
         )
         return edge_hidden, cutoff, unit_vectors
 
-    def forward(
+    def _aggregate_messages(
         self,
         hidden: torch.Tensor,
         types: torch.Tensor,
         center: torch.Tensor,
         neighbor: torch.Tensor,
         vectors: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the scalar sum, mixed Cartesian vector, edge embedding and cutoff."""
         n_atoms = hidden.shape[0]
         normalized = self.input_norm(hidden)
 
@@ -143,51 +146,166 @@ class MessageBlock(nn.Module):
             scalar_message = hidden.new_zeros(
                 (n_atoms, self.hidden_dim)
             ) + parameter_dependency
-            vector_invariants = hidden.new_zeros(
-                (n_atoms, self.vector_channels)
+            mixed = hidden.new_zeros(
+                (n_atoms, self.vector_channels, 3)
             ) + parameter_dependency
+            return (
+                scalar_message,
+                mixed,
+                hidden.new_empty((0, self.group_gate.in_features)),
+                vectors.new_empty((0,)),
+            )
+
+        edge_hidden, cutoff, unit_vectors = self._edge_features(
+            types, center, neighbor, vectors
+        )
+        gates = torch.sigmoid(self.group_gate(edge_hidden))
+        gates = gates * cutoff.unsqueeze(-1)
+
+        values = self.value_projection(normalized)[neighbor]
+        grouped_values = values.reshape(
+            -1, self.message_groups, self.group_width
+        )
+        edge_values = (grouped_values * gates.unsqueeze(-1)).reshape(
+            -1, self.hidden_dim
+        )
+        scalar_message = hidden.new_zeros((n_atoms, self.hidden_dim))
+        scalar_message.scatter_add_(
+            0, center.unsqueeze(-1).expand_as(edge_values), edge_values
+        )
+
+        if self.vector_channels:
+            vector_gates = torch.sigmoid(self.vector_gate(edge_hidden))
+            vector_gates = vector_gates * cutoff.unsqueeze(-1)
+            source = self.vector_source(normalized)[neighbor]
+            edge_vectors = (
+                vector_gates * source
+            ).unsqueeze(-1) * unit_vectors.unsqueeze(1)
+            vector_sum = hidden.new_zeros((n_atoms, self.vector_channels, 3))
+            vector_sum.scatter_add_(
+                0,
+                center.view(-1, 1, 1).expand_as(edge_vectors),
+                edge_vectors,
+            )
+            # Channel mixing commutes with rotations of the Cartesian axes.
+            mixed = self.vector_mix(vector_sum.transpose(1, 2)).transpose(1, 2)
         else:
-            edge_hidden, cutoff, unit_vectors = self._edge_features(
-                types, center, neighbor, vectors
-            )
-            gates = torch.sigmoid(self.group_gate(edge_hidden))
-            gates = gates * cutoff.unsqueeze(-1)
+            mixed = hidden.new_empty((n_atoms, 0, 3))
+        return scalar_message, mixed, edge_hidden, cutoff
 
-            values = self.value_projection(normalized)[neighbor]
-            grouped_values = values.reshape(
-                -1, self.message_groups, self.group_width
-            )
-            edge_values = (grouped_values * gates.unsqueeze(-1)).reshape(
-                -1, self.hidden_dim
-            )
-            scalar_message = hidden.new_zeros((n_atoms, self.hidden_dim))
-            scalar_message.scatter_add_(
-                0, center.unsqueeze(-1).expand_as(edge_values), edge_values
-            )
-
-            if self.vector_channels:
-                vector_gates = torch.sigmoid(self.vector_gate(edge_hidden))
-                vector_gates = vector_gates * cutoff.unsqueeze(-1)
-                source = self.vector_source(normalized)[neighbor]
-                edge_vectors = (
-                    vector_gates * source
-                ).unsqueeze(-1) * unit_vectors.unsqueeze(1)
-                vector_sum = hidden.new_zeros(
-                    (n_atoms, self.vector_channels, 3)
-                )
-                vector_sum.scatter_add_(
-                    0,
-                    center.view(-1, 1, 1).expand_as(edge_vectors),
-                    edge_vectors,
-                )
-                # Mix the channel axis independently for x/y/z.  This commutes
-                # with spatial rotations and is therefore equivariant.
-                mixed = self.vector_mix(vector_sum.transpose(1, 2)).transpose(1, 2)
-                vector_invariants = mixed.square().sum(dim=-1)
-            else:
-                vector_invariants = hidden.new_zeros((n_atoms, 0))
-
+    def _update_hidden(
+        self,
+        hidden: torch.Tensor,
+        scalar_message: torch.Tensor,
+        vector_invariants: torch.Tensor,
+        extra_preactivation: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         update_input = torch.cat(
             (self.message_norm(scalar_message), vector_invariants), dim=-1
         )
-        return hidden + self.update(update_input)
+        if extra_preactivation is None:
+            return hidden + self.update(update_input)
+        preactivation = self.update[0](update_input) + extra_preactivation
+        return hidden + self.update[2](self.update[1](preactivation))
+
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        types: torch.Tensor,
+        center: torch.Tensor,
+        neighbor: torch.Tensor,
+        vectors: torch.Tensor,
+    ) -> torch.Tensor:
+        scalar, vector, _, _ = self._aggregate_messages(
+            hidden, types, center, neighbor, vectors
+        )
+        return self._update_hidden(hidden, scalar, vector.square().sum(dim=-1))
+
+
+class EuropeBlock(MessageBlock):
+    """Extend Moon's scalar and Cartesian messages with persistent angular state.
+
+    The state and edge harmonics use the descriptor's orthonormal real basis.
+    The first three components of that basis are k*(z, x, y), where
+    k = sqrt(3/(4*pi)). Higher orders are packed consecutively by angular order.
+    """
+
+    def __init__(self, *, l_max: int, **message_params):
+        super().__init__(**message_params)
+        if self.vector_channels <= 0 or l_max <= 0:
+            raise ValueError("Europe requires positive angular channels and l_max.")
+        self.l_max = int(l_max)
+        self.l1_scale = math.sqrt(C3B_VALUES[0])
+        channels = self.vector_channels
+        message_dim = self.group_gate.in_features
+        # One transport gate per order. Moon already supplies l=1 injection.
+        self.direction_gates = nn.Linear(
+            message_dim + 2 * self.l_max * channels, (2 * self.l_max - 1) * channels
+        )
+        self.direction_mix = nn.ModuleList(
+            nn.Linear(channels, channels, bias=False) for _ in range(self.l_max)
+        )
+        self.higher_order_update = None
+        if self.l_max > 1:
+            self.higher_order_update = nn.Linear(
+                (self.l_max - 1) * channels, message_dim, bias=False
+            )
+
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        direction: torch.Tensor,
+        types: torch.Tensor,
+        center: torch.Tensor,
+        neighbor: torch.Tensor,
+        vectors: torch.Tensor,
+        harmonics: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        scalar, vector, edge_hidden, cutoff = self._aggregate_messages(
+            hidden, types, center, neighbor, vectors
+        )
+        widths = [2 * order + 1 for order in range(1, self.l_max + 1)]
+        states = direction.split(widths, dim=-1)
+        if center.numel():
+            bases = harmonics.split(widths, dim=-1)
+            center_probes, neighbor_probes = [], []
+            for order, (state, basis) in enumerate(zip(states, bases), start=1):
+                center_probes.append((state[center] * basis[:, None]).sum(dim=-1))
+                neighbor_probes.append(
+                    ((-1) ** order) * (state[neighbor] * basis[:, None]).sum(dim=-1)
+                )
+            gate_input = torch.cat(
+                [edge_hidden, *center_probes, *neighbor_probes], dim=-1
+            )
+            gates = self.direction_gates(gate_input).tanh().reshape(
+                center.numel(), 2 * self.l_max - 1, self.vector_channels
+            )
+
+            updated = []
+            for index, (state, basis, mix) in enumerate(
+                zip(states, bases, self.direction_mix)
+            ):
+                transported = mix(state.transpose(1, 2)).transpose(1, 2)[neighbor]
+                message = gates[:, index, :, None] * transported
+                if index:
+                    injection_gate = gates[:, self.l_max + index - 1, :, None]
+                    message = message + injection_gate * basis[:, None]
+                message = cutoff[:, None, None] * message
+                updated.append(
+                    state.scatter_add(0, center[:, None, None].expand_as(message), message)
+                )
+            # Convert the shared Cartesian sum only after the Moon channel mix.
+            updated[0] = updated[0] + self.l1_scale * vector.roll(1, dims=-1)
+        else:
+            updated = list(states)
+
+        # Moon's trained update expects a Cartesian squared norm.
+        l1_norm = updated[0].square().sum(dim=-1) / self.l1_scale**2
+        extra = None
+        if self.higher_order_update is not None:
+            higher_norms = torch.cat(
+                [state.square().sum(dim=-1) for state in updated[1:]], dim=-1
+            )
+            extra = self.higher_order_update(higher_norms)
+        new_hidden = self._update_hidden(hidden, scalar, l1_norm, extra)
+        return new_hidden, torch.cat(updated, dim=-1)

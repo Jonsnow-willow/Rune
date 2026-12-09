@@ -9,7 +9,7 @@ from ase.data import atomic_numbers
 from .descriptor import Descriptor
 from .equivariant import DirectionEncoder, EquivariantBlock, LocalEquivariantUpdate
 from .layers import ElementwiseLinearHead, RMSNorm, ResidualBlock
-from .message import MessageBlock
+from .message import EuropeBlock, MessageBlock
 from .zbl import ZBLRepulsion
 
 
@@ -18,6 +18,13 @@ def _structure_ids(
 ) -> torch.Tensor:
     counts = n_atoms_per_structure.to(device=device, dtype=torch.long)
     return torch.repeat_interleave(torch.arange(counts.numel(), device=device), counts)
+
+
+def interaction_mode(state_l_max: int, message_layers: int) -> str:
+    """Select the interaction graph for the two-axis architecture."""
+    if state_l_max == 0:
+        return "scalar"
+    return "europe" if message_layers else "local_equivariant"
 
 
 def _accumulate_direct_edge_derivatives(
@@ -102,34 +109,41 @@ class Mobius(nn.Module):
         self.ffn_dim = int(self.params.get("ffn_dim", 2 * self.hidden_dim))
         self.activation = str(self.params.get("activation", "silu"))
         self.message_layers = int(self.params.get("message_layers", 2))
-        self.message_mode = self.params.get("message_mode", "scalar")
-        if self.message_mode not in ("scalar", "equivariant", "local_equivariant"):
-            raise ValueError(
-                "message_mode must be 'scalar', 'equivariant', or 'local_equivariant'."
-            )
+        uses_axes = "state_l_max" in self.params
+        if uses_axes:
+            state_l_max = self.params["state_l_max"]
+            self.message_mode = interaction_mode(state_l_max, self.message_layers)
+            self.equivariant_l_max = state_l_max
+            self.vector_channels = self.equivariant_channels = self.params["angular_channels"]
+        else:
+            # Historical checkpoint configurations select the original graph.
+            self.message_mode = self.params.get("message_mode", "scalar")
+            if self.message_mode not in ("scalar", "equivariant", "local_equivariant"):
+                raise ValueError(f"Unknown Möbius message mode: {self.message_mode!r}.")
+            self.vector_channels = int(self.params.get("vector_channels", 8))
+            self.equivariant_channels = int(self.params.get("equivariant_channels", 8))
+            self.equivariant_l_max = self.params.get("equivariant_l_max")
+            if self.equivariant_l_max is None:
+                self.equivariant_l_max = int(self.params["l_max"])
         if self.message_mode == "equivariant" and self.message_layers < 1:
             raise ValueError("Equivariant messages require positive layers and channels.")
         if self.message_mode == "local_equivariant" and self.message_layers != 0:
             raise ValueError("local_equivariant message_mode requires message_layers = 0.")
         self.uses_angular_state = self.message_mode != "scalar"
-        self.equivariant_channels = int(self.params.get("equivariant_channels", 8))
-        self.equivariant_l_max = self.params.get("equivariant_l_max")
-        if self.equivariant_l_max is None:
-            self.equivariant_l_max = int(self.params["l_max"])
         if self.uses_angular_state:
             if self.equivariant_channels < 1:
                 raise ValueError("equivariant_channels must be a positive integer.")
             if not 1 <= self.equivariant_l_max <= min(int(self.params["l_max"]), 8):
                 raise ValueError("equivariant_l_max must be in 1..min(l_max, 8).")
-            self.params.update(
-                message_mode=self.message_mode,
-                equivariant_channels=self.equivariant_channels,
-                equivariant_l_max=self.equivariant_l_max,
-            )
+            if not uses_axes:
+                self.params.update(
+                    message_mode=self.message_mode,
+                    equivariant_channels=self.equivariant_channels,
+                    equivariant_l_max=self.equivariant_l_max,
+                )
         self.message_dim = int(self.params.get("message_dim", self.hidden_dim))
         self.pair_dim = int(self.params.get("pair_dim", 16))
         self.message_groups = int(self.params.get("message_groups", 8))
-        self.vector_channels = int(self.params.get("vector_channels", 8))
         self.norm_eps = float(self.params.get("norm_eps", 1.0e-8))
         if (
             min(
@@ -160,10 +174,11 @@ class Mobius(nn.Module):
                 "message_dim": self.message_dim,
                 "pair_dim": self.pair_dim,
                 "message_groups": self.message_groups,
-                "vector_channels": self.vector_channels,
                 "norm_eps": self.norm_eps,
             }
         )
+        if not uses_axes:
+            self.params["vector_channels"] = self.vector_channels
 
         self.descriptor = Descriptor(self.params)
         self.n_desc_radial = int(self.params["n_desc_radial"])
@@ -228,7 +243,16 @@ class Mobius(nn.Module):
             self.direction_encoder = DirectionEncoder(
                 self.n_desc_angular, self.equivariant_channels, self.equivariant_l_max
             )
-        if self.message_mode == "equivariant":
+        if self.message_mode == "europe":
+            self.message_blocks = nn.ModuleList(
+                EuropeBlock(
+                    **message_params,
+                    vector_channels=self.vector_channels,
+                    l_max=self.equivariant_l_max,
+                )
+                for _ in range(self.message_layers)
+            )
+        elif self.message_mode == "equivariant":
             self.message_blocks = nn.ModuleList(
                 EquivariantBlock(
                     **message_params,
@@ -242,7 +266,7 @@ class Mobius(nn.Module):
                 MessageBlock(**message_params, vector_channels=self.vector_channels)
                 for _ in range(self.message_layers)
             )
-        if self.message_mode == "local_equivariant":
+        if self.message_mode in ("local_equivariant", "europe"):
             self.local_equivariant_update = LocalEquivariantUpdate(
                 hidden_dim=self.hidden_dim,
                 message_dim=self.message_dim,
@@ -269,6 +293,25 @@ class Mobius(nn.Module):
                 "evaluates ZBL on the radial neighbor list."
             )
 
+    def restrict_europe(
+        self, *, angular_state: bool = True, messages: bool = True
+    ) -> Mobius:
+        """Copy Europe's enabled subgraph and its trained parameters and buffers."""
+        if self.message_mode != "europe":
+            raise ValueError("restrict_europe requires a full two-axis Europe model.")
+        params = dict(self.params)
+        if not angular_state:
+            params["state_l_max"] = 0
+        if not messages:
+            params["message_layers"] = 0
+        # Construction initializes weights that will all be overwritten.
+        with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+            reduced = Mobius(params)
+        reduced.to(next(self.parameters()))
+        source = self.state_dict()
+        reduced.load_state_dict({key: source[key] for key in reduced.state_dict()})
+        return reduced.train(self.training)
+
     def encode(
         self,
         descriptors: torch.Tensor,
@@ -291,8 +334,10 @@ class Mobius(nn.Module):
             direction = self.direction_encoder(
                 angular.normalized_moments(moments, self.equivariant_l_max)
             )
-            if self.message_mode == "local_equivariant":
-                return self.local_equivariant_update(hidden, direction)
+            if self.message_mode in ("local_equivariant", "europe"):
+                hidden = self.local_equivariant_update(hidden, direction)
+                if not self.message_layers:
+                    return hidden
             harmonics = angular.normalized_basis(edge_vectors, self.equivariant_l_max)
             for message_block in self.message_blocks:
                 hidden, direction = message_block(

@@ -83,7 +83,7 @@ Model read_model(const char* path) {
   require(model.i("message_layers") >= 0 && model.i("blocks") >= 0, "negative layer count");
   require(model.i("activation") >= 0 && model.i("activation") <= 2, "unsupported activation");
   const int mode = model.i("message_mode");
-  require(mode >= 0 && mode <= 2, "unsupported message mode");
+  require(mode >= 0 && mode <= 3, "unsupported message mode");
   require(model.i("l_max") >= 1 && model.i("l_max") <= 8, "unsupported angular order");
   require(!model.i("message_layers") || model.i("hidden_dim") % model.i("message_groups") == 0,
           "invalid message groups");
@@ -97,10 +97,11 @@ Model read_model(const char* path) {
   const int nr=model.i("n_desc_radial"), na=model.i("n_desc_angular"), q=model.i("input_dim");
   const int l=model.i("l_max"), components=l*(l+2), ec=model.i("equivariant_channels");
   const int el=model.i("equivariant_l_max"), md=model.i("message_dim"), vc=model.i("vector_channels");
-  const bool eq=mode == 1, local_eq=mode == 2;
+  const bool eq=mode == 1, local_eq=mode == 2, europe=mode == 3;
   require(q == nr+na*model.i("num_L"), "descriptor dimension mismatch");
-  require(!eq || (ec>0 && el>=1 && el<=l && model.i("message_layers")>0),
+  require(!model.passes_angular_states() || (ec>0 && el>=1 && el<=l && model.i("message_layers")>0),
           "invalid equivariant dimensions");
+  require(!europe || vc==ec, "Europe vector and angular widths must match");
   require(!local_eq || (ec>0 && el>=1 && el<=l && model.i("message_layers")==0),
           "invalid local equivariant dimensions or message layer count");
   auto shape = [&](const std::string& name, int rows, int cols) {
@@ -120,15 +121,25 @@ Model read_model(const char* path) {
   shape("desc.basis_offsets",1,components+1);
   shape("desc.invariant_offsets",1,model.i("num_L")+1);
   shape("desc.orthonormal_scale",1,components);
+  if (europe) {
+    // Europe converts Cartesian vectors to the normalized real l=1 basis
+    // and divides their squared norms by this same metric at readout.
+    double l1_scale[3];
+    cuda_check(cudaMemcpy(l1_scale,model.t("desc.orthonormal_scale").data(),
+                          sizeof(l1_scale),cudaMemcpyDeviceToHost));
+    const double expected=std::sqrt(3.0/(4.0*std::acos(-1.0)));
+    for (double scale : l1_scale)
+      require(std::abs(scale-expected)<1e-12, "invalid Europe l=1 harmonic scale");
+  }
   require(model.t("desc.basis_terms").cols==5 && model.t("desc.invariant_terms").cols==7,
           "invalid descriptor polynomial tables");
   for (int b=0; b<model.i("blocks"); ++b) {
     const std::string p="residual_blocks."+std::to_string(b);
     shape(p+".norm.weight",1,h); affine(p+".ffn.0",f,h); affine(p+".ffn.2",h,f);
   }
-  if (eq || local_eq) for (int order=0; order<el; ++order)
+  if (model.passes_angular_states() || local_eq) for (int order=0; order<el; ++order)
     affine("direction_encoder.projections."+std::to_string(order),ec,na,false);
-  if (local_eq) {
+  if (local_eq || europe) {
     checked_work_size(size_t(ec)*el*(el+2));
     affine("local_equivariant_update.update.0",md,ec*el);
     affine("local_equivariant_update.update.2",h,md);
@@ -149,6 +160,12 @@ Model read_model(const char* path) {
     } else if (vc) {
       affine(p+".vector_gate",vc,md); affine(p+".vector_source",vc,h,false);
       affine(p+".vector_mix",vc,vc,false);
+    }
+    if (europe) {
+      affine(p+".direction_gates",(2*el-1)*ec,md+2*ec*el);
+      for (int order=0; order<el; ++order)
+        affine(p+".direction_mix."+std::to_string(order),ec,ec,false);
+      if (el>1) affine(p+".higher_order_update",md,(el-1)*ec,false);
     }
   }
   if (model.i("zbl_enabled")) {
@@ -318,9 +335,9 @@ Mobius::Mobius(const char* model_path, int number_of_atoms) : model_(read_model(
   invalid_.resize(1, mobius_native::Init::uninitialized);
   rebuild_.resize(1, mobius_native::Init::uninitialized);
   const int mode = model_.i("message_mode");
-  const char* mode_name = mode == 2 ? "local equivariant" : (mode == 1 ? "equivariant" : "scalar/local");
+  const char* mode_names[] = {"scalar/local", "equivariant", "local equivariant", "Europe"};
   printf("Möbius native CUDA: %zu elements, %d message layers, mode %s (double precision).\n",
-         model_.elements.size(), model_.i("message_layers"), mode_name);
+         model_.elements.size(), model_.i("message_layers"), mode_names[mode]);
 }
 
 mobius_native::Edges Mobius::make_edges(Box& box, const GPU_Vector<int>& types,
@@ -456,12 +473,12 @@ void Mobius::compute(Box& box, const GPU_Vector<int>& types,
   std::vector<std::shared_ptr<MessageCache>> scalar(layers);
   std::vector<std::shared_ptr<EquivariantCache>> angular(layers);
   const int mode = model_.i("message_mode");
-  const bool equivariant = mode == 1;
-  const bool local_equivariant = mode == 2;
+  const bool equivariant = model_.passes_angular_states();
+  const bool local_equivariant = mode == 2 || mode == 3;
   std::shared_ptr<LocalEquivariantCache> local_angular;
-  if (equivariant) direction = direction_forward(model_, state.moments);
-  else if (local_equivariant)
-    hidden = local_equivariant_forward(model_, hidden, state.moments, local_angular);
+  if (local_equivariant)
+    hidden = local_equivariant_forward(model_, hidden, state.moments, local_angular, &direction);
+  else if (equivariant) direction = direction_forward(model_, state.moments);
   for (int layer=0; layer<layers; ++layer) {
     const std::string prefix = "message_blocks."+std::to_string(layer);
     if (equivariant) {
@@ -488,11 +505,10 @@ void Mobius::compute(Box& box, const GPU_Vector<int>& types,
       dh = previous_h; d_direction = previous_direction;
     } else dh = message_backward(model_,prefix,edges,*scalar[layer],dh,edge_gradient);
   }
-  if (equivariant) d_moments = direction_backward(model_,d_direction);
-  else if (local_equivariant) {
+  if (local_equivariant) {
     // The angular update adds a residual to hidden, so dh also flows unchanged to local_backward.
-    d_moments = local_equivariant_backward(model_,*local_angular,dh);
-  }
+    d_moments = local_equivariant_backward(model_,*local_angular,dh,equivariant ? &d_direction : nullptr);
+  } else if (equivariant) d_moments = direction_backward(model_,d_direction);
   Tensor dq = local_backward(model_,*local,dh);
   descriptor_backward(model_,edges,state,dq,d_moments,d_harmonics,edge_gradient);
   add_zbl(model_,edges,energy,edge_gradient);

@@ -229,6 +229,32 @@ void scalar_aggregate_backward(const Edges& e,const Tensor& logits,const Tensor&
   }
 }
 
+// Both Moon and Europe use these Cartesian messages before the angular readout.
+Tensor vector_aggregate(const Edges& e, const Tensor& logits, const EdgeGeometry& geometry,
+                        const Tensor& source, const Tensor& mix) {
+  const int channels = source.cols;
+  Tensor sum(e.atoms, channels*3);
+  Tensor mixed(e.atoms, channels*3, Init::uninitialized);
+  vector_forward_kernel<<<blocks(size_t(e.count)*channels*3),threads>>>(e.count,channels,
+      e.center.data(),e.neighbor.data(),logits.data(),geometry.cutoff.data(),
+      source.data(),geometry.unit.data(),sum.data()); launch_check();
+  vector_mix_kernel<<<blocks(mixed.size()),threads>>>(e.atoms,channels,false,sum.data(),
+      mix.data(),mixed.data()); launch_check();
+  return mixed;
+}
+
+void vector_aggregate_backward(const Edges& e, const Tensor& logits, const EdgeGeometry& geometry,
+    const Tensor& source, const Tensor& mix, const Tensor& dmixed, Tensor& dlogits,
+    Tensor& dcutoff, Tensor& dsource, Tensor& dunit) {
+  const int channels = source.cols;
+  Tensor dsum(e.atoms, channels*3, Init::uninitialized);
+  vector_mix_kernel<<<blocks(dsum.size()),threads>>>(e.atoms,channels,true,dmixed.data(),
+      mix.data(),dsum.data()); launch_check();
+  vector_backward_kernel<<<blocks(dlogits.size()),threads>>>(e.count,channels,e.center.data(),
+      e.neighbor.data(),logits.data(),geometry.cutoff.data(),source.data(),geometry.unit.data(),
+      dsum.data(),dlogits.data(),dcutoff.data(),dsource.data(),dunit.data()); launch_check();
+}
+
 struct MessageCache {
   Tensor hidden,edge_pre,group_logits,values,scalar_sum;
   Tensor vector_logits,source,mixed;
@@ -257,13 +283,7 @@ Tensor message_forward(const Model& m,const std::string& p,const Edges& e,
     if(channels) {
       c.vector_logits=linear(edge_hidden,m.t(p+".vector_gate.weight"),m.t(p+".vector_gate.bias"));
       c.source=linear(normalized,m.t(p+".vector_source.weight"));
-      Tensor vector_sum(e.atoms,channels*3);
-      c.mixed=Tensor(e.atoms,channels*3,Init::uninitialized);
-      vector_forward_kernel<<<blocks(size_t(e.count)*channels*3),threads>>>(e.count,channels,
-        e.center.data(),e.neighbor.data(),c.vector_logits.data(),c.geometry.cutoff.data(),
-        c.source.data(),c.geometry.unit.data(),vector_sum.data()); launch_check();
-      vector_mix_kernel<<<blocks(c.mixed.size()),threads>>>(e.atoms,channels,false,
-        vector_sum.data(),m.t(p+".vector_mix.weight").data(),c.mixed.data()); launch_check();
+      c.mixed=vector_aggregate(e,c.vector_logits,c.geometry,c.source,m.t(p+".vector_mix.weight"));
       vector_norm_kernel<<<blocks(invariants.size()),threads>>>(e.atoms,channels,c.mixed.data(),invariants.data()); launch_check();
     }
   } else c.scalar_sum=Tensor(e.atoms,hidden.cols);
@@ -296,14 +316,10 @@ Tensor message_backward(const Model& m,const std::string& p,const Edges& e,
   if(channels) {
     Tensor dinvariants=slice(dinput,dhidden.cols,channels);
     Tensor dmixed(e.atoms,channels*3,Init::uninitialized);
-    Tensor dvsum(e.atoms,channels*3,Init::uninitialized);
     vector_norm_backward_kernel<<<blocks(dmixed.size()),threads>>>(dmixed.size(),c.mixed.data(),dinvariants.data(),dmixed.data()); launch_check();
-    vector_mix_kernel<<<blocks(dvsum.size()),threads>>>(e.atoms,channels,true,dmixed.data(),m.t(p+".vector_mix.weight").data(),dvsum.data()); launch_check();
     Tensor dvector_logits(e.count,channels,Init::uninitialized),dsource(e.atoms,channels);
-    vector_backward_kernel<<<blocks(dvector_logits.size()),threads>>>(e.count,channels,
-      e.center.data(),e.neighbor.data(),c.vector_logits.data(),c.geometry.cutoff.data(),
-      c.source.data(),c.geometry.unit.data(),dvsum.data(),dvector_logits.data(),dcutoff.data(),
-      dsource.data(),dunit.data()); launch_check();
+    vector_aggregate_backward(e,c.vector_logits,c.geometry,c.source,m.t(p+".vector_mix.weight"),
+        dmixed,dvector_logits,dcutoff,dsource,dunit);
     add_inplace(dnormalized,linear_backward(dsource,m.t(p+".vector_source.weight")));
     add_inplace(dedge_hidden,linear_backward(dvector_logits,m.t(p+".vector_gate.weight")));
   }

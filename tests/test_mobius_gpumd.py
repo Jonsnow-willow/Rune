@@ -31,7 +31,7 @@ from rune.mobius.model import Mobius
 from rune.mobius.plugin import load_model, resolve_params
 
 
-MODES = ("local", "local_equivariant", "scalar", "equivariant")
+MODES = ("local", "local_equivariant", "scalar", "equivariant", "europe")
 
 
 def model_for(mode, **changes):
@@ -48,6 +48,9 @@ def model_for(mode, **changes):
     if mode in ("equivariant", "local_equivariant"):
         config.update(message_mode=mode, equivariant_channels=3,
                       equivariant_l_max=4)
+    elif mode == "europe":
+        config.pop("vector_channels")
+        config.update(state_l_max=4, angular_channels=3)
     config.update(changes)
     torch.manual_seed(20261021)
     model = Mobius(resolve_params(config)).double().eval()
@@ -203,12 +206,12 @@ class NativeGPUMDTests(unittest.TestCase):
                       [.30,.75,.19],[.68,.63,.81]],
                      cell=[[4.1,.1,.2],[.0,4.3,.1],[.1,.0,4.5]], pbc=True)
 
-    def test_four_modes_triclinic_periodic_images(self):
+    def test_modes_triclinic_periodic_images(self):
         for mode in MODES:
             with self.subTest(mode=mode):
                 self.run_model(model_for(mode), self.small_atoms(), mode+"-small")
 
-    def test_four_modes_large_cell_gpu_bins(self):
+    def test_modes_large_cell_gpu_bins(self):
         atoms = Atoms("FeCFeCFeC", positions=[[.2,.3,.4],[19.2,.6,.4],[2.,1.,.7],
                       [8.,7.,9.],[9.8,7.2,8.1],[14.,14.,14.]],
                       cell=[[20.,.2,.4],[0.,20.5,.3],[.2,0.,21.]], pbc=True)
@@ -230,6 +233,10 @@ class NativeGPUMDTests(unittest.TestCase):
                 model = model_for(mode, rcut_radial=3., rcut_angular=4.2,
                                   zbl=[.8,2.8], equivariant_l_max=2)
                 self.run_model(model, self.small_atoms(), mode+"-angular-zbl")
+
+    def test_europe_first_order_only(self):
+        model = model_for("europe", state_l_max=1, rcut_radial=3., rcut_angular=4.2)
+        self.run_model(model, self.small_atoms(), "europe-l1")
 
     def test_short_nve_matches_reference_each_step(self):
         for mode in MODES:

@@ -91,6 +91,38 @@ converts the total virial to stress using $\boldsymbol\sigma=-\mathbf W/V$.
 
 ## Möbius variants
 
+### The two-axis family
+
+Earth, Mars, Moon and Europe share the descriptor, scalar encoder and energy
+head. Mars's angular encoder mixes radial channels independently at each
+order, and its atomwise update reads squared norms. Europe's first operation
+after the shared encoder is this complete Mars update. The resulting angular
+state also initializes its message blocks.
+
+Every Europe block computes Moon's grouped scalar message and its mixed
+Cartesian vector `v` using the same edge kernel and parameter shapes. At
+first order Europe adds `v` to the previous state and the gated sum of
+neighbor states. Higher orders receive gated neighbor states and edge
+harmonics. Angular gates read the shared edge embedding and the projections
+of the endpoint states onto the edge harmonics. The updated first-order norm
+feeds Moon's scalar update. Higher-order norms add a bias-free projection to
+the same update's preactivation.
+
+The descriptor's orthonormal first-order basis is `k*(z,x,y)`, with
+`k = sqrt(3/(4π))`. Europe applies that map to Moon's Cartesian message
+before adding it to the state and divides the resulting squared norm by
+`k²` at the Moon readout.
+
+Removing the message blocks leaves Mars's local update. Removing the angular
+state leaves Moon's transient vector calculation at every layer. Removing
+both leaves Earth. [Configuration and shared-weight restrictions](configuration.md#möbius-architectures)
+
+### Historical checkpoint architectures
+
+Existing Local (Earth), Local EQ (Mars), MP (Moon) and EQ checkpoints use
+the following calculation paths. In particular, historical EQ weights select
+the original edge network and angular injection described below.
+
 ```mermaid
 flowchart TD
     X["Elements, positions and periodic cell"] --> Q["Local invariant descriptors"]

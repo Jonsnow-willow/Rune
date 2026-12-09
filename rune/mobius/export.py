@@ -17,7 +17,7 @@ import torch
 from .descriptor import Q123_TERMS, Q233_TERMS, Q134_TERMS, _complex_power_terms
 
 
-_MESSAGE_MODES = {"scalar": 0, "equivariant": 1, "local_equivariant": 2}
+_MESSAGE_MODES = {"scalar": 0, "equivariant": 1, "local_equivariant": 2, "europe": 3}
 
 
 def _basis_terms(angular):
@@ -89,7 +89,7 @@ def export_data(model):
     if any(value.dtype not in (torch.float32, torch.float64)
            for value in model.state_dict().values()):
         raise ValueError("Native Möbius export requires float32 or float64 weights and buffers.")
-    params = model.params
+    params = dict(model.params, vector_channels=model.vector_channels)
     names = (
         "n_desc_radial", "n_desc_angular", "k_max_radial", "k_max_angular",
         "l_max", "hidden_dim", "blocks", "ffn_dim", "message_layers",

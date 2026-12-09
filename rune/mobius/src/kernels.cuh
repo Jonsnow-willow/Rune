@@ -207,6 +207,10 @@ struct Model {
   int i(const std::string& key) const { return ints.at(key); }
   double r(const std::string& key) const { return reals.at(key); }
   const Tensor& t(const std::string& key) const { return tensors.at(key); }
+  bool passes_angular_states() const {
+    const int mode = i("message_mode");
+    return mode == 1 || mode == 3;
+  }
 };
 struct Edges {
   int atoms = 0, count = 0;
@@ -258,6 +262,11 @@ Tensor scalar_aggregate(const Edges&, const Tensor& gate_logits, const Tensor& c
 void scalar_aggregate_backward(const Edges&, const Tensor& logits, const Tensor& cutoff,
                               const Tensor& values, const Tensor& d_sum, Tensor& d_logits,
                               Tensor& d_cutoff, Tensor& d_values);
+Tensor vector_aggregate(const Edges&, const Tensor& logits, const EdgeGeometry&,
+                        const Tensor& source, const Tensor& mix);
+void vector_aggregate_backward(const Edges&, const Tensor& logits, const EdgeGeometry&,
+                               const Tensor& source, const Tensor& mix, const Tensor& d_cartesian,
+                               Tensor& d_logits, Tensor& d_cutoff, Tensor& d_source, Tensor& d_unit);
 struct MessageCache;
 Tensor message_forward(const Model&, const std::string& prefix, const Edges&,
                        const Tensor& hidden, std::shared_ptr<MessageCache>&);
@@ -268,9 +277,10 @@ Tensor direction_forward(const Model&, const Tensor& moments);
 Tensor direction_backward(const Model&, const Tensor& d_direction);
 struct LocalEquivariantCache;
 Tensor local_equivariant_forward(const Model&, const Tensor& hidden, const Tensor& moments,
-                                 std::shared_ptr<LocalEquivariantCache>&);
+                                 std::shared_ptr<LocalEquivariantCache>&, Tensor* direction = nullptr);
 // Return the raw angular-moment gradient. The residual hidden gradient is dh.
-Tensor local_equivariant_backward(const Model&, const LocalEquivariantCache&, const Tensor& dh);
+Tensor local_equivariant_backward(const Model&, const LocalEquivariantCache&, const Tensor& dh,
+                                  const Tensor* downstream_direction = nullptr);
 void equivariant_forward(const Model&, const std::string& prefix, const Edges&,
                          const Tensor& h, const Tensor& direction, const Tensor& harmonics,
                          Tensor& new_h, Tensor& new_direction, std::shared_ptr<EquivariantCache>&);

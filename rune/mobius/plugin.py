@@ -5,7 +5,7 @@ from typing import Any, Mapping
 
 from ase.data import atomic_numbers
 
-from .model import Mobius
+from .model import Mobius, interaction_mode
 
 
 PLUGIN_NAME = "mobius-force-field"
@@ -46,12 +46,52 @@ _DEFAULTS = {
     "message_mode": "scalar",
     "equivariant_channels": 8,
     "equivariant_l_max": None,
+    "state_l_max": None,
+    "angular_channels": None,
     "norm_eps": 1.0e-8,
 }
 
 
+def _resolve_axes(values: dict, resolved: dict) -> str:
+    """Store only the canonical axes in new checkpoints; validate old aliases."""
+    requested_mode = values.get("message_mode")
+    old_order = values.get("equivariant_l_max")
+    default_order = old_order
+    if default_order is None:
+        default_order = resolved["l_max"] if requested_mode in ("local_equivariant", "europe") else 0
+    order = values.get("state_l_max", default_order)
+    if type(order) is not int or not 0 <= order <= min(resolved["l_max"], 8):
+        raise ValueError("state_l_max must be an integer in 0..min(l_max, 8).")
+    if old_order is not None and (type(old_order) is not int or order != old_order):
+        raise ValueError("state_l_max and equivariant_l_max disagree.")
+    widths = [
+        values[key] for key in ("angular_channels", "vector_channels", "equivariant_channels")
+        if key in values
+    ]
+    width = widths[0] if widths else _DEFAULTS["vector_channels"]
+    if any(type(value) is not int or value != width for value in widths):
+        raise ValueError("angular_channels and its legacy width aliases must agree.")
+    if width < 0 or (order > 0 and width == 0):
+        raise ValueError("angular_channels must be nonnegative and positive for angular states.")
+    mode = interaction_mode(order, resolved["message_layers"])
+    if requested_mode is not None and requested_mode != mode:
+        raise ValueError(f"Axes select {mode!r}, incompatible with message_mode={requested_mode!r}.")
+    for name in ("message_mode", "vector_channels", "equivariant_channels", "equivariant_l_max"):
+        resolved.pop(name)
+    resolved.update(state_l_max=order, angular_channels=width)
+    return mode
+
+
 def resolve_params(values: dict) -> dict:
     resolved = _resolve_descriptor_config(values, extra_defaults=_DEFAULTS)
+    uses_axes = (
+        "state_l_max" in values or "angular_channels" in values
+        or resolved["message_mode"] == "europe"
+    )
+    if not uses_axes:
+        # Preserve the resolved parameter identity used by full-state resume.
+        resolved.pop("state_l_max")
+        resolved.pop("angular_channels")
     for name in ("hidden_dim", "ffn_dim", "message_dim", "pair_dim", "message_groups"):
         if (
             not isinstance(resolved[name], int)
@@ -67,11 +107,13 @@ def resolve_params(values: dict) -> dict:
         ):
             raise ValueError(f"{name} must be a nonnegative integer.")
     mode = resolved["message_mode"]
-    if mode not in ("scalar", "equivariant", "local_equivariant"):
+    if uses_axes:
+        mode = _resolve_axes(values, resolved)
+    elif mode not in ("scalar", "equivariant", "local_equivariant"):
         raise ValueError(
             "message_mode must be 'scalar', 'equivariant', or 'local_equivariant'."
         )
-    if mode != "scalar":
+    elif mode != "scalar":
         channels = resolved["equivariant_channels"]
         order = resolved["equivariant_l_max"]
         if order is None:
