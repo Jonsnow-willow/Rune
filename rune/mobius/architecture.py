@@ -10,7 +10,7 @@ def normalize_interaction_params(params: Mapping) -> dict:
     result = dict(params)
     uses_axes = "state_l_max" in params or "angular_channels" in params
     mode = result.pop("message_mode", None)
-    if mode is not None and mode not in ("scalar", "equivariant", "local_equivariant"):
+    if "message_mode" in params and mode not in ("scalar", "equivariant", "local_equivariant"):
         raise ValueError(f"Unknown Möbius message_mode: {mode!r}.")
     layers = params.get("message_layers", 2)
     if type(layers) is not int or layers < 0:

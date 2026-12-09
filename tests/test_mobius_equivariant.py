@@ -475,6 +475,10 @@ class MobiusEquivariantTests(unittest.TestCase):
         cases = [
             ({"message_mode": "unknown"}, "message_mode"),
             ({"message_layers": 0}, "message_layers"),
+            ({"eq_kernel_version": 3}, "eq_kernel_version"),
+            ({"message_mode": "scalar", "eq_kernel_version": 2}, "eq_kernel_version"),
+            ({"message_mode": "local_equivariant", "message_layers": 0, "eq_kernel_version": 1},
+             "eq_kernel_version"),
             ({"equivariant_channels": 0}, "equivariant_channels"),
             ({"equivariant_channels": True}, "equivariant_channels"),
             ({"equivariant_l_max": 0}, "equivariant_l_max"),
