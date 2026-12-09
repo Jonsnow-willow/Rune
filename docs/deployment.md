@@ -25,7 +25,7 @@ export_model(model, "runs/gpumd/mobius.txt")
 PY
 ```
 
-The exporter creates the output directory. Earth, Mars, Moon and Europe
+The exporter creates the output directory. Earth, Mars, Moon and Titan
 use the same schema 3 format. The file stores `state_l_max`, `message_layers`
 and `angular_channels` alongside the weights. Deploy it with the adapter
 from this branch.

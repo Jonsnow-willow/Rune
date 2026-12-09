@@ -77,8 +77,8 @@ weights.
 
 Forces and virials are derived from this same energy. The PyTorch path uses
 automatic differentiation for network partial derivatives and analytical
-contraction for descriptor geometry. Moon and Europe also contribute explicit edge
-derivatives from message passing. Mars and Europe include derivatives through
+contraction for descriptor geometry. Moon and Titan also contribute explicit edge
+derivatives from message passing. Mars and Titan include derivatives through
 their angular states. These paths are combined in
 [`model.py`](../rune/potential/model.py), rather than fitting a separate force
 output. RUNE returns a nine-component virial per structure; its ASE interface
@@ -89,22 +89,22 @@ converts the total virial to stress using $\boldsymbol\sigma=-\mathbf W/V$.
 | Node representation | Local | With hidden-state messages |
 | --- | --- | --- |
 | Scalar between blocks (`state_l_max = 0`) | Earth | Moon |
-| Scalar and angular (`state_l_max > 0`) | Mars | Europe |
+| Scalar and angular (`state_l_max > 0`) | Mars | Titan |
 
 Set `message_layers = 0` for local models and a positive depth for message
 passing. All four use geometric neighbors in the descriptor. The shared width
-`angular_channels` sets the number of angular channels in Mars and Europe
+`angular_channels` sets the number of angular channels in Mars and Titan
 and the number of transient vector channels in Moon.
 
-Earth, Mars, Moon and Europe share the descriptor, scalar encoder and energy
+Earth, Mars, Moon and Titan share the descriptor, scalar encoder and energy
 head. Mars's angular encoder mixes radial channels independently at each
-order, and its atomwise update reads squared norms. Europe's first operation
+order, and its atomwise update reads squared norms. Titan's first operation
 after the shared encoder is this complete Mars update. The resulting angular
 state also initializes its message blocks.
 
-Every Europe block computes Moon's grouped scalar message and its mixed
+Every Titan block computes Moon's grouped scalar message and its mixed
 Cartesian vector `v` using the same edge kernel and parameter shapes. At
-first order Europe adds `v` to the previous state and the gated sum of
+first order Titan adds `v` to the previous state and the gated sum of
 neighbor states. Higher orders receive gated neighbor states and edge
 harmonics. Angular gates read the shared edge embedding and the projections
 of the endpoint states onto the edge harmonics. The updated first-order norm
@@ -112,7 +112,7 @@ feeds Moon's scalar update. Higher-order norms add a bias-free projection to
 the same update's preactivation.
 
 The descriptor's orthonormal first-order basis is `k*(z,x,y)`, with
-`k = sqrt(3/(4π))`. Europe applies that map to Moon's Cartesian message
+`k = sqrt(3/(4π))`. Titan applies that map to Moon's Cartesian message
 before adding it to the state and divides the resulting squared norm by
 `k²` at the Moon readout.
 

@@ -6,7 +6,7 @@ float32 inference weight is [model.pt](model.pt).
 ## Archive status
 
 The weight and recipes in this directory record the original training run.
-The EQ weights use the retired equivariant message kernel. Europe has a different
+The EQ weights use the retired equivariant message kernel. Titan has a different
 architecture and requires its own trained weights.
 
 ## Architecture

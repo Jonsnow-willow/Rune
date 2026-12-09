@@ -17,7 +17,7 @@ my-run/
 └── test.xyz       # optional
 ```
 
-This example trains Europe on silicon and oxygen. Adjust the element list and cutoffs for your data.
+This example trains Titan on silicon and oxygen. Adjust the element list and cutoffs for your data.
 
 ```toml
 [model]
@@ -71,18 +71,18 @@ New checkpoints and native exports record these axes directly.
 | Earth | 0 | 0 | Local invariant descriptor |
 | Mars | positive | 0 | Local angular moments contracted into scalars |
 | Moon | 0 | positive | Transient vectors contracted within each block |
-| Europe | positive | positive | Local angular moments, Moon vectors and persistent angular states |
+| Titan | positive | positive | Local angular moments, Moon vectors and persistent angular states |
 
 The settings below control the modules that each variant actually evaluates.
 
 | Module | Used by | Settings |
 | --- | --- | --- |
 | Descriptor, scalar encoder and energy head | All four | Element order, cutoffs and basis, `hidden_dim`, `blocks`, `ffn_dim`, activation and normalization |
-| Local angular projection and scalar update | Mars, Europe | `state_l_max`, `angular_channels`, `message_dim` (width of the local update) |
-| Scalar messages and transient vectors | Moon, Europe | `message_layers`, `message_groups`, `message_dim`, `pair_dim`, `message_basis_size`, `message_cutoff`, `angular_channels` |
-| Angular transport between atoms | Europe | Uses the same orders, width and message depth as the preceding modules |
+| Local angular projection and scalar update | Mars, Titan | `state_l_max`, `angular_channels`, `message_dim` (width of the local update) |
+| Scalar messages and transient vectors | Moon, Titan | `message_layers`, `message_groups`, `message_dim`, `pair_dim`, `message_basis_size`, `message_cutoff`, `angular_channels` |
+| Angular transport between atoms | Titan | Uses the same orders, width and message depth as the preceding modules |
 
-For example, with `plugin = "rune.potential"` in `[model]`, these settings build Europe:
+For example, with `plugin = "rune.potential"` in `[model]`, these settings build Titan:
 
 ```toml
 [model.params]
@@ -98,21 +98,22 @@ positive width and is limited by the descriptor's `l_max`. Setting the state
 order to zero preserves the descriptor's local angular invariants and Moon's
 transient vector branch.
 
-For a shared-weight comparison, load a full Europe checkpoint and restrict it
-in memory. Each result is an independent model, including its descriptor scaler.
+For a shared-weight comparison, load a Titan checkpoint and use
+`restrict_europe()` in memory. Each result is an independent model, including
+its descriptor scaler.
 
 ```python
 from rune.potential.plugin import load_model
 
-europe = load_model("checkpoints/best.pt", device="cpu")
-earth = europe.restrict_europe(angular_state=False, messages=False)
-mars = europe.restrict_europe(messages=False)
-moon = europe.restrict_europe(angular_state=False)
+titan = load_model("checkpoints/best.pt", device="cpu")
+earth = titan.restrict_europe(angular_state=False, messages=False)
+mars = titan.restrict_europe(messages=False)
+moon = titan.restrict_europe(angular_state=False)
 ```
 
 The same checkpoint can also be exported for GPUMD. Loading a historical
 Möbius-OAM checkpoint requires a separate migration. The archived EQ weights
-were trained with a different message kernel from Europe.
+were trained with a different message kernel from Titan.
 
 ## Shared sections and defaults
 

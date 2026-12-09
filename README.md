@@ -11,7 +11,7 @@ and exports a native CUDA evaluator for GPUMD.
 Möbius offers four combinations of angular state and message passing.
 **Earth** uses local invariant features. **Mars** adds an atomwise readout of
 angular moments. **Moon** exchanges scalar features with transient vector
-messages. **Europe** combines Mars's local update with Moon's messages and
+messages. **Titan** combines Mars's local update with Moon's messages and
 transports angular states between atoms.
 [Möbius configuration](docs/configuration.md#möbius-architectures)
 
