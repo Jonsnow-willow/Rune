@@ -260,7 +260,7 @@ void prepare_descriptor_model(Model& model) {
 DescriptorState descriptor_forward(const Model& model, const Edges& edges) {
   int nr = model.i("n_desc_radial"), na = model.i("n_desc_angular");
   int order = model.i("l_max"), components = order * (order + 2);
-  int eq_order = model.i("equivariant_l_max");
+  int eq_order = model.i("state_l_max");
   int eq_components = model.passes_angular_states() ? eq_order * (eq_order + 2) : 0;
   int outputs = model.i("num_L"), qdim = model.i("input_dim");
   checked_work_size(size_t(edges.atoms) * na * components);
@@ -316,7 +316,7 @@ void descriptor_backward(
   if (!edges.count) return;
   int nr = model.i("n_desc_radial"), na = model.i("n_desc_angular");
   int order = model.i("l_max"), components = order * (order + 2);
-  int eq_order = model.i("equivariant_l_max");
+  int eq_order = model.i("state_l_max");
   int eq_components = model.passes_angular_states() ? eq_order * (eq_order + 2) : 0;
   int qdim = model.i("input_dim");
   const auto& cache = *state.cache;

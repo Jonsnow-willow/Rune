@@ -17,9 +17,6 @@ import torch
 from .descriptor import Q123_TERMS, Q233_TERMS, Q134_TERMS, _complex_power_terms
 
 
-_MESSAGE_MODES = {"scalar": 0, "equivariant": 1, "local_equivariant": 2}
-
-
 def _basis_terms(angular):
     """Sparse real angular polynomials: component, coefficient, x/y/z powers."""
     rows, offsets = [], [0]
@@ -81,32 +78,26 @@ def _invariant_terms(angular):
 
 def export_data(model):
     """Build the native schema without changing model weights, device or dtype."""
-    mode = _MESSAGE_MODES.get(model.message_mode)
-    if mode is None:
-        raise NotImplementedError(
-            f"Native GPUMD export does not support Möbius mode {model.message_mode!r}."
-        )
     if any(value.dtype not in (torch.float32, torch.float64)
            for value in model.state_dict().values()):
         raise ValueError("Native Möbius export requires float32 or float64 weights and buffers.")
-    params = dict(model.params, vector_channels=model.vector_channels)
+    params = model.params
     names = (
         "n_desc_radial", "n_desc_angular", "k_max_radial", "k_max_angular",
         "l_max", "hidden_dim", "blocks", "ffn_dim", "message_layers",
-        "message_dim", "pair_dim", "message_groups", "vector_channels",
+        "message_dim", "pair_dim", "message_groups", "state_l_max", "angular_channels",
         "message_basis_size", "max_neighbors_radial", "max_neighbors_angular",
     )
     ints = {name: int(params[name]) for name in names}
     activations = {"tanh": 0, "silu": 1, "swish": 1, "gelu": 2}
     ints.update(
         n_types=model.n_elements, num_L=model.num_L, input_dim=model.input_dim,
-        message_mode=mode,
-        equivariant_channels=model.equivariant_channels,
-        equivariant_l_max=model.equivariant_l_max,
         activation=activations[model.activation.strip().lower()],
         zbl_enabled=int(model.zbl is not None),
         zbl_flexible=int(model.zbl is not None and model.zbl.flexible),
     )
+    if model.uses_legacy_eq:
+        ints["eq_kernel_version"] = 1
     reals = {name: float(params[name]) for name in
              ("rcut_radial", "rcut_angular", "message_cutoff", "norm_eps")}
     reals.update(zbl_rc_inner=model.zbl.rc_inner if model.zbl else 0.0,
@@ -134,10 +125,9 @@ def export_model(model, path):
         path = path.with_name(path.name.replace("model_", "mobius_", 1) + ".txt")
     ints, reals, tensors = export_data(model)
     path.parent.mkdir(parents=True, exist_ok=True)
-    schema = 2 if model.uses_shared_equivariant_messages else 1
     with path.open("w", encoding="utf-8", newline="\n") as handle:
         handle.write(f"mobius1 {model.n_elements} {' '.join(model.elements)}\n")
-        handle.write(f"schema {schema}\n")
+        handle.write("schema 3\n")
         handle.write(f"ints {len(ints)}\n")
         for name, value in ints.items():
             handle.write(f"{name} {value}\n")

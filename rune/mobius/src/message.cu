@@ -265,7 +265,7 @@ struct MessageCache {
 Tensor message_forward(const Model& m,const std::string& p,const Edges& e,
     const Tensor& hidden,std::shared_ptr<MessageCache>& state) {
   state=std::make_shared<MessageCache>(); auto& c=*state;
-  int channels=m.i("vector_channels"), activation=m.i("activation");
+  int channels=m.i("angular_channels"), activation=m.i("activation");
   double eps=m.r("norm_eps");
   c.hidden=hidden;
   // With no edges the vector invariants are exactly zero; otherwise the norm
@@ -300,7 +300,7 @@ Tensor message_backward(const Model& m,const std::string& p,const Edges& e,
   // No edge means the update is position-independent and the hidden derivative
   // is exactly the residual identity (all parameter gradients are irrelevant).
   if(!e.count) return dhidden;
-  int channels=m.i("vector_channels"), activation=m.i("activation");
+  int channels=m.i("angular_channels"), activation=m.i("activation");
   double eps=m.r("norm_eps");
   Tensor dpre=activate_backward(c.update_pre,linear_backward(dhidden,m.t(p+".update.2.weight")),activation);
   Tensor dinput=linear_backward(dpre,m.t(p+".update.0.weight"));

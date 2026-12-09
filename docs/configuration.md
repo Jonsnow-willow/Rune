@@ -114,6 +114,7 @@ buffer values at their tensor precision, matching the parameters used in predict
 
 Select the persistent angular order with `state_l_max` and the number of
 hidden-state exchanges with `message_layers` in `[model.params]`.
+New checkpoints and native exports record these axes directly.
 
 | Model | `state_l_max` | `message_layers` | Angular information used |
 |---|---:|---:|---|
@@ -153,9 +154,10 @@ moon = europe.restrict_europe(angular_state=False)
 
 ### Existing configurations and checkpoints
 
-Configurations using only the historical fields retain their original model
-graph and checkpoint identity, including the earlier EQ kernel selected by
-`message_mode = "equivariant"`. Use the original recipe for checkpoint resume.
+Historical configurations and checkpoints are translated to the same axes
+when loaded. The earlier EQ kernel selected by `message_mode = "equivariant"`
+in a historical recipe is identified by `eq_kernel_version = 1` after
+conversion. The original recipe can also be used to resume training.
 The following examples show these historical configurations.
 
 ```toml

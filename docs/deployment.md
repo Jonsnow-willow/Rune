@@ -38,11 +38,12 @@ the input and output paths:
 | Europe | A two-axis Europe training checkpoint | `runs/gpumd-europe/mobius.txt` |
 
 The same API accepts a full Möbius training checkpoint, including one from
-your own fine-tuning run. Export preserves the model values. For Europe,
-reinstall the adapter from this branch and rebuild GPUMD. The three native
-message modes are scalar (0), equivariant (1) and local equivariant (2).
-Europe uses schema 2 with equivariant mode. Historical EQ uses schema 1
-with the same mode. Earth, Mars and Moon still export with schema 1.
+your own fine-tuning run. Export preserves the model values. Reinstall the
+adapter and rebuild GPUMD to read schema 3. For all four architectures, this
+format stores `state_l_max`, `message_layers` and the common `angular_channels`
+width. Re-exporting a historical EQ checkpoint also writes `eq_kernel_version = 1`
+to select the equations used to train its weights. The reader accepts schema 1
+and schema 2 files with their original mode numbers.
 
 ## Compile GPUMD with Möbius
 

@@ -15,7 +15,7 @@ public:
   void compute(Box&, const GPU_Vector<int>&, const GPU_Vector<double>&,
                GPU_Vector<double>&, GPU_Vector<double>&, GPU_Vector<double>&) override;
   bool supports_heat_current() const {
-    return model_.i("message_mode") == 0 && model_.i("message_layers") == 0;
+    return model_.i("state_l_max") == 0 && model_.i("message_layers") == 0;
   }
   const mobius_native::ScratchStats& scratch_stats() const { return scratch_->stats(); }
   const NeighborStats& neighbor_stats() const { return neighbor_stats_; }

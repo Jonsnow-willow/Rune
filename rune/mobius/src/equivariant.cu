@@ -168,8 +168,8 @@ __global__ void probes_backward_kernel(int count,int channels,int maximum,int co
 } // namespace
 
 Tensor direction_forward(const Model& m,const Tensor& moments) {
-  int radial=m.i("n_desc_angular"),channels=m.i("equivariant_channels");
-  int maximum=m.i("equivariant_l_max"),source_m=moments.cols/radial;
+  int radial=m.i("n_desc_angular"),channels=m.i("angular_channels");
+  int maximum=m.i("state_l_max"),source_m=moments.cols/radial;
   int target_m=maximum*(maximum+2);
   Tensor result(moments.rows,channels*target_m,Init::uninitialized);
   for(int l=1;l<=maximum;++l) if(moments.rows) {
@@ -182,10 +182,10 @@ Tensor direction_forward(const Model& m,const Tensor& moments) {
 }
 
 Tensor direction_backward(const Model& m,const Tensor& ddirection) {
-  int radial=m.i("n_desc_angular"),channels=m.i("equivariant_channels");
-  int maximum=m.i("equivariant_l_max"),descriptor_l=m.i("l_max");
+  int radial=m.i("n_desc_angular"),channels=m.i("angular_channels");
+  int maximum=m.i("state_l_max"),descriptor_l=m.i("l_max");
   int source_m=descriptor_l*(descriptor_l+2),target_m=maximum*(maximum+2);
-  // Orders above equivariant_l_max are absent from the direction encoder and
+  // Orders above state_l_max are absent from the direction encoder and
   // therefore have zero adjoints in the full descriptor moment tensor.
   Tensor result(ddirection.rows,radial*source_m,
     maximum==descriptor_l ? Init::uninitialized : Init::zero);
@@ -207,8 +207,8 @@ Tensor local_equivariant_forward(const Model& model, const Tensor& hidden, const
   state = std::make_shared<LocalEquivariantCache>();
   state->direction = direction_forward(model, moments);
   if (direction) *direction = state->direction;
-  const int channels = model.i("equivariant_channels");
-  const int order = model.i("equivariant_l_max");
+  const int channels = model.i("angular_channels");
+  const int order = model.i("state_l_max");
   const int components = order * (order + 2);
   const int activation = model.i("activation");
   Tensor invariants(hidden.rows, order * channels, Init::uninitialized);
@@ -227,8 +227,8 @@ Tensor local_equivariant_forward(const Model& model, const Tensor& hidden, const
 
 Tensor local_equivariant_backward(const Model& model, const LocalEquivariantCache& state,
                                   const Tensor& dh, const Tensor* downstream_direction) {
-  const int channels = model.i("equivariant_channels");
-  const int order = model.i("equivariant_l_max");
+  const int channels = model.i("angular_channels");
+  const int order = model.i("state_l_max");
   const int components = order * (order + 2);
   const int activation = model.i("activation");
   Tensor dactive = linear_backward(dh, model.t("local_equivariant_update.update.2.weight"));
@@ -257,7 +257,7 @@ void equivariant_forward(const Model& m,const std::string& p,const Edges& e,
     const Tensor& hidden,const Tensor& direction,const Tensor& harmonics,
     Tensor& new_hidden,Tensor& new_direction,std::shared_ptr<EquivariantCache>& state) {
   state=std::make_shared<EquivariantCache>(); auto& c=*state;
-  int channels=m.i("equivariant_channels"),maximum=m.i("equivariant_l_max");
+  int channels=m.i("angular_channels"),maximum=m.i("state_l_max");
   int components=maximum*(maximum+2),aw=maximum*channels,activation=m.i("activation");
   double eps=m.r("norm_eps");
   const bool europe=m.uses_composed_eq();
@@ -323,7 +323,7 @@ void equivariant_forward(const Model& m,const std::string& p,const Edges& e,
 void equivariant_backward(const Model& m,const std::string& p,const Edges& e,
     const EquivariantCache& c,const Tensor& dhidden,const Tensor& ddirection,
     Tensor& previous_dh,Tensor& previous_direction,Tensor& dharmonics,Tensor& dvectors) {
-  int channels=m.i("equivariant_channels"),maximum=m.i("equivariant_l_max");
+  int channels=m.i("angular_channels"),maximum=m.i("state_l_max");
   int components=maximum*(maximum+2),aw=maximum*channels,activation=m.i("activation");
   int md=m.i("message_dim"),base=m.i("message_basis_size")+m.i("pair_dim");
   const bool europe=m.uses_composed_eq();

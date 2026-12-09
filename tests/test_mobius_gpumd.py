@@ -238,6 +238,29 @@ class NativeGPUMDTests(unittest.TestCase):
         model = model_for("europe", state_l_max=1, rcut_radial=3., rcut_angular=4.2)
         self.run_model(model, self.small_atoms(), "europe-l1")
 
+    def test_historical_wire_formats(self):
+        def old_header(text, schema, mode):
+            header, payload = text.split("\nreals ", 1)
+            signature, _, _, *rows = header.splitlines()
+            ints = dict(row.split() for row in rows)
+            width = ints.pop("angular_channels")
+            order = ints.pop("state_l_max")
+            ints.pop("eq_kernel_version", None)
+            ints.update(message_mode=mode, vector_channels=width,
+                        equivariant_channels=width, equivariant_l_max=order)
+            lines = [signature, f"schema {schema}", f"ints {len(ints)}"]
+            lines.extend(f"{key} {value}" for key, value in ints.items())
+            return "\n".join(lines) + "\nreals " + payload
+
+        cases = ((1, 0, "local"), (1, 0, "scalar"), (1, 2, "local_equivariant"),
+                 (1, 1, "equivariant"), (1, 3, "europe"), (2, 1, "europe"))
+        for schema, mode, variant in cases:
+            with self.subTest(schema=schema, mode=mode, variant=variant):
+                self.run_model(
+                    model_for(variant), self.small_atoms(), f"schema-{schema}-{variant}",
+                    edit_model_text=lambda text: old_header(text, schema, mode),
+                )
+
     def test_short_nve_matches_reference_each_step(self):
         for mode in MODES:
             with self.subTest(mode=mode):
@@ -340,13 +363,13 @@ class NativeGPUMDTests(unittest.TestCase):
                                 "neighbor-capacity",expect_failure=True)
         self.assertIn("neighbor capacity exceeded",output)
 
-    def test_native_local_equivariant_rejects_nonzero_message_layers(self):
+    def test_message_layers_require_message_weights(self):
         output = self.run_model(
             model_for("local_equivariant"), self.small_atoms(), "local-equivariant-layers",
             expect_failure=True,
             edit_model_text=lambda text: text.replace("\nmessage_layers 0\n", "\nmessage_layers 1\n"),
         )
-        self.assertIn("invalid local equivariant dimensions or message layer count", output)
+        self.assertIn("missing or incorrectly shaped tensor 'message_blocks.0.", output)
 
     @unittest.skipUnless(os.environ.get("RUNE_GPUMD_CHECKPOINT"),"No trained checkpoint selected")
     def test_trained_checkpoint_weights_and_runtime_dimensions(self):

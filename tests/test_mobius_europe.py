@@ -9,6 +9,7 @@ import torch
 from rune.mobius.message import MessageBlock
 from rune.mobius.model import Mobius
 from rune.mobius.plugin import PLUGIN_NAME, load_model, resolve_params
+from rune.runtime.checkpoint import Checkpoint, read_checkpoint
 from test_mobius_equivariant import (
     _assert_same_prediction,
     _batch,
@@ -55,12 +56,13 @@ class MobiusEuropeTests(unittest.TestCase):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 resolve_params({**_COMMON, "state_l_max": 1, "angular_channels": 3, **overrides})
         scalar = _model(dict(state_l_max=0, angular_channels=0), _device())
-        self.assertEqual(scalar.message_mode, "scalar")
-        self.assertEqual(scalar.vector_channels, 0)
+        self.assertEqual(scalar.params["state_l_max"], 0)
+        self.assertIsNone(scalar.message_blocks[0].vector_source)
         legacy = _model(dict(message_mode="equivariant", equivariant_channels=3,
                              vector_channels=2), _device())
-        self.assertEqual(legacy.message_mode, "equivariant")
-        self.assertFalse(legacy.uses_shared_equivariant_messages)
+        self.assertIn("message_blocks.0.center_context.weight", legacy.state_dict())
+        self.assertEqual((legacy.params["state_l_max"], legacy.params["angular_channels"],
+                          legacy.params["eq_kernel_version"]), (_COMMON["l_max"], 3, 1))
 
     def test_existing_equivariant_mode_accepts_axes_without_an_extra_mode_name(self):
         axes = dict(state_l_max=_ORDER, angular_channels=_CHANNELS, message_layers=_LAYERS)
@@ -68,8 +70,9 @@ class MobiusEuropeTests(unittest.TestCase):
         explicit = resolve_params({**_COMMON, **axes, "message_mode": "equivariant"})
         self.assertEqual(implicit, explicit)
         full = Mobius(explicit)
-        self.assertEqual(full.message_mode, "equivariant")
-        self.assertTrue(full.uses_shared_equivariant_messages)
+        self.assertNotIn("message_mode", full.params)
+        self.assertIn("message_blocks.0.vector_source.weight", full.state_dict())
+        self.assertIn("message_blocks.0.direction_gates.weight", full.state_dict())
         for config in ({}, axes):
             with self.subTest(config=config), self.assertRaises(ValueError):
                 resolve_params({**_COMMON, **config, "message_mode": "europe"})
@@ -78,8 +81,6 @@ class MobiusEuropeTests(unittest.TestCase):
         device = _device()
         europe = _europe(device).eval()
         weights = europe.state_dict()
-        self.assertEqual(europe.message_mode, "equivariant")
-        self.assertTrue(europe.uses_shared_equivariant_messages)
         cases = (
             ("Earth", False, False, dict(message_mode="scalar", message_layers=0)),
             ("Mars", True, False, dict(message_mode="local_equivariant", message_layers=0,
@@ -95,8 +96,6 @@ class MobiusEuropeTests(unittest.TestCase):
                 shared = {key: weights[key] for key in reference.state_dict()}
                 reference.load_state_dict(shared, strict=True)
                 restricted = europe.restrict_europe(angular_state=angular, messages=messages)
-                self.assertEqual(restricted.message_mode, reference.message_mode)
-                self.assertFalse(restricted.uses_shared_equivariant_messages)
                 self.assertFalse(restricted.training)
                 self.assertEqual(restricted.state_dict().keys(), shared.keys())
                 for key, tensor in restricted.state_dict().items():
@@ -179,35 +178,57 @@ class MobiusEuropeTests(unittest.TestCase):
         for key in ("forces", "virial"):
             self.assertEqual(actual[key].count_nonzero().item(), 0)
 
-    def test_full_checkpoint_round_trip(self):
+    def test_two_axis_checkpoints_remain_canonical_after_load_and_resave(self):
         device = _device()
-        model = _europe(device).eval()
-        with TemporaryDirectory() as directory:
-            checkpoint = Path(directory) / "europe.pt"
-            torch.save(dict(plugin={"name": PLUGIN_NAME}, model_params=model.params,
-                            model_state_dict=model.state_dict()), checkpoint)
-            restored = load_model(checkpoint, device=device).eval()
-        self.assertEqual(restored.message_mode, "equivariant")
-        self.assertTrue(restored.uses_shared_equivariant_messages)
+        full = _europe(device).eval()
         batch = _batch(device)
-        with torch.no_grad():
-            actual, expected = restored(batch), model(batch)
-        for key in ("energy", "energies", "forces", "virial"):
-            _assert_same_prediction(actual[key], expected[key])
+        legacy_fields = {"message_mode", "vector_channels", "equivariant_l_max",
+                         "equivariant_channels"}
+        cases = (
+            (full, _ORDER, _LAYERS),
+            (full.restrict_europe(angular_state=False), 0, _LAYERS),
+            (full.restrict_europe(messages=False), _ORDER, 0),
+            (full.restrict_europe(angular_state=False, messages=False), 0, 0),
+        )
+        with TemporaryDirectory() as directory:
+            for original, order, layers in cases:
+                with self.subTest(state_l_max=order, message_layers=layers), torch.no_grad():
+                    model = original
+                    expected = model(batch)
+                    for filename in ("first.pt", "resaved.pt"):
+                        writer = Checkpoint(directory, {}, {"name": PLUGIN_NAME}, model.params)
+                        path = writer.save(filename, model, optimizer=None, epoch=1, best_metric=0.)
+                        params = read_checkpoint(path)["model_params"]
+                        self.assertTrue(legacy_fields.isdisjoint(params))
+                        self.assertNotIn("eq_kernel_version", params)
+                        self.assertEqual((params["state_l_max"], params["message_layers"],
+                                          params["angular_channels"]), (order, layers, _CHANNELS))
+                        model = load_model(path, device=device).eval()
+                        self.assertEqual(model.state_dict().keys(), original.state_dict().keys())
+                        actual = model(batch)
+                        for key in ("energy", "energies", "forces", "virial"):
+                            _assert_same_prediction(actual[key], expected[key])
 
     def test_published_checkpoints_keep_baseline_predictions(self):
         # Predictions from e03310e on the fixed periodic Fe/C graph.
         reference = {
-            "loc": (-14.84159660, -26.78743935, 16.39310455),
-            "mp": (-15.01395416, -29.96584320, 15.88849926),
-            "eq": (-14.76010227, -26.67206001, 16.33999443),
+            "loc": ((0, 0), (-14.84159660, -26.78743935, 16.39310455)),
+            "mp": ((0, 2), (-15.01395416, -29.96584320, 15.88849926)),
+            "eq": ((4, 2), (-14.76010227, -26.67206001, 16.33999443)),
         }
         models = Path(__file__).resolve().parents[1] / "models"
         device = _device()
-        for name, values in reference.items():
-            with self.subTest(checkpoint=name):
+        for name, (axes, values) in reference.items():
+            with self.subTest(checkpoint=name), TemporaryDirectory() as directory:
                 model = load_model(models / f"mobius-oam-{name}" / "model.pt", device=device)
-                self.assertFalse(model.uses_shared_equivariant_messages)
+                writer = Checkpoint(directory, {}, {"name": PLUGIN_NAME}, model.params)
+                path = writer.save("resaved.pt", model, optimizer=None, epoch=1, best_metric=0.)
+                params = read_checkpoint(path)["model_params"]
+                self.assertTrue({"message_mode", "vector_channels", "equivariant_channels",
+                                 "equivariant_l_max"}.isdisjoint(params))
+                self.assertEqual((params["state_l_max"], params["message_layers"]), axes)
+                self.assertEqual(params.get("eq_kernel_version"), 1 if name == "eq" else None)
+                model = load_model(path, device=device)
                 batch = _batch(device, dtype=torch.float32)
                 batch["types"] = torch.tensor(
                     [model.elements.index(s) for s in ("Fe", "C", "Fe", "C")], device=device

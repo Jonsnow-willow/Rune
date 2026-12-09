@@ -54,16 +54,16 @@ class NativeExportTests(unittest.TestCase):
         flexible = dict(rc_inner=0.0, rc_outer=0.0, flexible=True,
                         parameters=[[0.5, 1.8, .18, 3.2, .51, .94, .28, .40, .03, .20]] * 3)
         cases = (
-            ("local", dict(message_layers=0), 1, 0),
-            ("scalar", dict(message_layers=2), 1, 0),
-            ("equivariant", dict(message_layers=2, message_mode="equivariant",
-                                 equivariant_channels=3), 1, 1),
+            ("local", dict(message_layers=0), 0, 2),
+            ("scalar", dict(message_layers=2), 0, 2),
+            ("scalar without vectors", dict(message_layers=2, vector_channels=0), 0, 0),
+            ("historical EQ", dict(message_layers=2, message_mode="equivariant",
+                                   equivariant_channels=3, equivariant_l_max=1), 1, 3),
             ("local_equivariant", dict(message_layers=0, message_mode="local_equivariant",
-                                       equivariant_channels=3), 1, 2),
-            ("shared equivariant", dict(message_layers=2, state_l_max=4, angular_channels=2),
-             2, 1),
+                                       equivariant_channels=3, equivariant_l_max=2), 2, 3),
+            ("shared equivariant", dict(message_layers=2, state_l_max=4, angular_channels=2), 4, 2),
         )
-        for label, config, expected_schema, native_mode in cases:
+        for label, config, order, channels in cases:
             for dtype in (torch.float32, torch.float64):
                 for zbl in (None, [1.0, 2.0], flexible):
                     with self.subTest(model=label, dtype=dtype, zbl=zbl):
@@ -74,31 +74,40 @@ class NativeExportTests(unittest.TestCase):
                             path = export_model(model, Path(directory) / "model")
                             self.assertEqual(path.name, "mobius.txt")
                             schema, elements, ints, reals, tensors = _read_export(path)
-                        self.assertEqual(schema, expected_schema)
+                        self.assertEqual(schema, 3)
                         self.assertEqual(elements, ["Fe", "C"])
                         self.assertEqual(ints["message_layers"], config["message_layers"])
-                        self.assertEqual(ints["message_mode"], native_mode)
+                        self.assertEqual(ints["state_l_max"], order)
+                        self.assertEqual(ints["angular_channels"], channels)
+                        legacy_fields = {"message_mode", "vector_channels", "equivariant_l_max",
+                                         "equivariant_channels"}
+                        self.assertTrue(legacy_fields.isdisjoint(ints))
+                        self.assertTrue(legacy_fields.isdisjoint(reals))
+                        self.assertEqual(ints.get("eq_kernel_version"),
+                                         1 if label == "historical EQ" else None)
                         self.assertEqual(ints["zbl_enabled"], int(zbl is not None))
                         self.assertEqual(reals["rcut_radial"], model.params["rcut_radial"])
                         for key, value in before.items():
                             torch.testing.assert_close(tensors[key], value.double(), rtol=0, atol=0)
                             torch.testing.assert_close(model.state_dict()[key], value, rtol=0, atol=0)
 
-    def test_restrictions_export_with_the_original_schema_and_mode(self):
+    def test_restrictions_export_only_their_active_axes(self):
         full = _model(message_layers=2, state_l_max=4, angular_channels=2)
         cases = (
             (False, False, 0, 0),
-            (True, False, 2, 0),
+            (True, False, 4, 0),
             (False, True, 0, 2),
         )
         with tempfile.TemporaryDirectory() as directory:
-            for angular, messages, expected_mode, expected_layers in cases:
+            for angular, messages, order, layers in cases:
                 with self.subTest(angular=angular, messages=messages):
                     model = full.restrict_europe(angular_state=angular, messages=messages)
                     path = export_model(model, Path(directory) / "reduced.txt")
                     schema, _, ints, _, _ = _read_export(path)
-                    self.assertEqual((schema, ints["message_mode"], ints["message_layers"]),
-                                     (1, expected_mode, expected_layers))
+                    self.assertEqual((schema, ints["state_l_max"], ints["message_layers"],
+                                      ints["angular_channels"]), (3, order, layers, 2))
+                    self.assertNotIn("eq_kernel_version", ints)
+                    self.assertNotIn("message_mode", ints)
 
     def test_sparse_angular_polynomials_and_derivatives_all_orders(self):
         torch.manual_seed(138)

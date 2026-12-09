@@ -149,6 +149,15 @@ class MobiusLocalEquivariantTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)
             checkpoint_path = train_local_equivariant_checkpoint(run)
+            # Resume an actual optimizer, scheduler and RNG state with an old
+            # parameter dictionary, including its inactive scalar-vector width.
+            old_checkpoint = read_checkpoint(checkpoint_path)
+            legacy = dict(old_checkpoint["model_params"])
+            legacy["equivariant_l_max"] = legacy.pop("state_l_max")
+            legacy["equivariant_channels"] = legacy.pop("angular_channels")
+            legacy.update(message_mode="local_equivariant", vector_channels=8)
+            old_checkpoint["model_params"] = legacy
+            torch.save(old_checkpoint, checkpoint_path)
             with redirect_stdout(io.StringIO()):
                 main(["train", str(run), "--resume", str(checkpoint_path), "--epochs", "2"])
 
@@ -160,7 +169,14 @@ class MobiusLocalEquivariantTests(unittest.TestCase):
             }
             self.assertEqual(optimizer_steps, {4})
             restored = load_model(checkpoint_path, device="cpu")
-            self.assertEqual(restored.params["message_mode"], "local_equivariant")
+            for params in (restored.params, checkpoint["model_params"],
+                           checkpoint["run_config"]["model"]["params"]):
+                self.assertEqual((params["state_l_max"], params["message_layers"],
+                                  params["angular_channels"]), (3, 0, 3))
+                self.assertTrue({"message_mode", "vector_channels", "equivariant_channels",
+                                 "equivariant_l_max", "eq_kernel_version"}.isdisjoint(params))
+            self.assertEqual(resolve_params(checkpoint["run_config"]["model"]["params"]),
+                             checkpoint["model_params"])
             for key, value in restored.state_dict().items():
                 torch.testing.assert_close(value, checkpoint["model_state_dict"][key], rtol=0, atol=0)
             self.assertTrue((run / "exports" / "mobius_epoch_1.txt").is_file())
@@ -177,7 +193,10 @@ class MobiusLocalEquivariantTests(unittest.TestCase):
                 self.assertTrue(np.isfinite(values).all())
 
             native_model = export_model(restored, run / "mobius.txt")
-            self.assertIn("\nmessage_mode 2\n", native_model.read_text())
+            text = native_model.read_text()
+            self.assertIn("\nschema 3\n", text)
+            self.assertIn("\nstate_l_max 3\n", text)
+            self.assertNotIn("\nmessage_mode ", text)
             self.assertEqual(native_model.read_bytes(), (run / "exports" / "mobius.txt").read_bytes())
 
 

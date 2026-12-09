@@ -18,6 +18,7 @@ import torch
 
 from rune.mobius.model import Mobius
 from rune.mobius.plugin import PLUGIN_NAME, load_model, resolve_params
+from rune.runtime.checkpoint import Checkpoint, read_checkpoint
 
 
 def _device():
@@ -336,8 +337,8 @@ def _check_empty_neighbors_keep_training_parameters_in_graph(device):
 def _check_old_scalar_parameters_and_checkpoint_keys_still_work(device, layers):
     model = _model(device, message_mode="scalar", message_layers=layers).eval()
     old_params = dict(model.params)
-    for name in ("message_mode", "equivariant_channels", "equivariant_l_max"):
-        old_params.pop(name, None)
+    old_params.pop("state_l_max")
+    old_params["vector_channels"] = old_params.pop("angular_channels")
     restored = Mobius(old_params).to(device=device, dtype=torch.float64).eval()
     restored.load_state_dict(model.state_dict(), strict=True)
     _assert_identical_state_dict(restored, model)
@@ -355,17 +356,24 @@ def _check_equivariant_checkpoint_roundtrip(device, tmp_path):
     # Exercise the float32 precision used by the archived OAM checkpoints.
     model = _model(device).float().eval()
     path = tmp_path / "equivariant.pt"
+    legacy_params = dict(model.params)
+    legacy_params.pop("eq_kernel_version")
+    legacy_params["equivariant_l_max"] = legacy_params.pop("state_l_max")
+    legacy_params["equivariant_channels"] = legacy_params.pop("angular_channels")
+    legacy_params.update(message_mode="equivariant", vector_channels=2)
     torch.save(
         {
             "plugin": {"name": PLUGIN_NAME},
-            "model_params": model.params,
+            "model_params": legacy_params,
             "model_state_dict": model.state_dict(),
         },
         path,
     )
     restored = load_model(path, device=device).eval()
-    assert restored.params["message_mode"] == "equivariant"
-    assert restored.params["equivariant_l_max"] == 4
+    assert restored.params["eq_kernel_version"] == 1
+    assert restored.params["state_l_max"] == 4
+    assert restored.params["angular_channels"] == 3
+    assert "message_mode" not in restored.params
     _assert_identical_state_dict(restored, model)
     batch = _batch(device, dtype=torch.float32)
     original = model(batch)
@@ -439,6 +447,30 @@ class MobiusEquivariantTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             _check_equivariant_checkpoint_roundtrip(self.device, Path(temporary))
 
+    def test_legacy_eq_checkpoint_recipe_retains_kernel_and_strict_identity(self):
+        recipe = dict(elements=["H"], hidden_dim=8, message_mode="equivariant",
+                      equivariant_channels=3, vector_channels=8)
+        config = {"model": {"plugin": "rune.mobius", "params": recipe}}
+        identity = {"name": PLUGIN_NAME, "reference": "rune.mobius"}
+        params = resolve_params(recipe)
+        model = Mobius(params)
+        with tempfile.TemporaryDirectory() as temporary:
+            writer = Checkpoint(temporary, config, identity, params)
+            path = writer.save("old-eq.pt", model, None, 1, 0.)
+            saved = read_checkpoint(path)
+            self.assertEqual(saved["model_params"], params)
+            saved_recipe = saved["run_config"]["model"]["params"]
+            self.assertEqual(saved_recipe["eq_kernel_version"], 1)
+            self.assertEqual(resolve_params(saved_recipe), params)
+            self.assertNotIn("message_mode", saved_recipe)
+            self.assertIn("message_mode", recipe)
+
+            shared = dict(params)
+            del shared["eq_kernel_version"]
+            reader = Checkpoint(temporary, config, identity, shared)
+            with self.assertRaisesRegex(ValueError, "resolved model parameters differ"):
+                reader.load(path, Mobius(shared), set_rng=False)
+
     def test_equivariant_configuration_validation(self):
         cases = [
             ({"message_mode": "unknown"}, "message_mode"),
@@ -455,7 +487,7 @@ class MobiusEquivariantTests(unittest.TestCase):
                 _params(**changes)
 
     def test_direction_order_defaults_to_descriptor_order(self):
-        self.assertEqual(_params(l_max=3)["equivariant_l_max"], 3)
+        self.assertEqual(_params(l_max=3)["state_l_max"], 3)
 
 
 if __name__ == "__main__":
