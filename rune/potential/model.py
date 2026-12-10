@@ -10,7 +10,7 @@ from .architecture import validate_interaction_params
 from .descriptor import Descriptor
 from .equivariant import DirectionEncoder, LocalEquivariantUpdate
 from .layers import ElementwiseLinearHead, RMSNorm, ResidualBlock
-from .message import EuropeBlock, MessageBlock
+from .message import AngularStateMessageBlock, MessageBlock
 from .zbl import ZBLRepulsion
 
 
@@ -209,7 +209,7 @@ class Mobius(nn.Module):
             )
         if self.uses_angular_state and self.message_layers:
             self.message_blocks = nn.ModuleList(
-                EuropeBlock(
+                AngularStateMessageBlock(
                     **message_params,
                     angular_channels=self.angular_channels,
                     l_max=self.state_l_max,
@@ -247,12 +247,14 @@ class Mobius(nn.Module):
                 "evaluates ZBL on the radial neighbor list."
             )
 
-    def restrict_europe(
+    def extract_submodel(
         self, *, angular_state: bool = True, messages: bool = True
     ) -> Mobius:
-        """Copy Europe's enabled subgraph and its trained parameters and buffers."""
+        """Return an independent copy with the selected angular state and message layers."""
         if not self.uses_angular_state or not self.message_layers:
-            raise ValueError("restrict_europe requires a full two-axis Europe model.")
+            raise ValueError(
+                "extract_submodel requires a model with angular state and message layers."
+            )
         params = dict(self.params)
         if not angular_state:
             params["state_l_max"] = 0

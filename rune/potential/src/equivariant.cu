@@ -69,8 +69,8 @@ __global__ void direction_update_kernel(int count,int channels,int maximum,int c
   if(k>=size_t(count)*maximum*channels) return;
   int c=k%channels,l=(k/channels)%maximum+1,e=k/(maximum*channels);
   int angular_width=maximum*channels,offset=(l-1)*channels+c;
-  // Europe supplies the first-order injection from Moon; its gate tensor
-  // consequently starts the injection block at order 2.
+  // The Cartesian vector supplies the first-order injection. Harmonic
+  // injection gates start at order 2.
   const bool inject = l > 1;
   const size_t index = size_t(e)*gate_width+offset;
   double a=tanh(logits[index]);
@@ -82,7 +82,7 @@ __global__ void direction_update_kernel(int count,int channels,int maximum,int c
   }
 }
 
-// Y_1 uses scale * (z,x,y). This is the linear map from a Moon vector into
+// Y_1 uses scale * (z,x,y). This is the linear map from a Cartesian vector into
 // that basis and its transpose for propagating the force/virial adjoint.
 template <bool Backward>
 __global__ void cartesian_l1_kernel(size_t count,int components,const double* scale,

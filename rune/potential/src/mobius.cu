@@ -134,14 +134,14 @@ Model read_model(const char* path) {
   shape("desc.invariant_offsets",1,model.i("num_L")+1);
   shape("desc.orthonormal_scale",1,components);
   if (model.passes_angular_states()) {
-    // Europe converts Cartesian vectors to the normalized real l=1 basis
-    // and divides their squared norms by this same metric at readout.
+    // The angular-state update converts Cartesian vectors to the normalized real
+    // l=1 basis. The scalar readout converts their squared norms back to Cartesian units.
     double l1_scale[3];
     cuda_check(cudaMemcpy(l1_scale,model.t("desc.orthonormal_scale").data(),
                           sizeof(l1_scale),cudaMemcpyDeviceToHost));
     const double expected=std::sqrt(3.0/(4.0*std::acos(-1.0)));
     for (double scale : l1_scale)
-      require(std::abs(scale-expected)<1e-12, "invalid Europe l=1 harmonic scale");
+      require(std::abs(scale-expected)<1e-12, "invalid l=1 harmonic scale for angular-state messages");
   }
   require(model.t("desc.basis_terms").cols==5 && model.t("desc.invariant_terms").cols==7,
           "invalid descriptor polynomial tables");

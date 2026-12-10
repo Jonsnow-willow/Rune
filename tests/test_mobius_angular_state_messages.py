@@ -1,4 +1,4 @@
-"""Shared-weight reductions and geometry checks for Möbius Europe."""
+"""Shared-weight submodels and geometry checks for angular-state message passing."""
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -37,7 +37,7 @@ def _model(config, device):
     )
 
 
-def _europe(device):
+def _angular_message_model(device):
     torch.manual_seed(20261209)
     model = _model(dict(state_l_max=_ORDER, angular_channels=_CHANNELS,
                         message_layers=_LAYERS), device)
@@ -49,7 +49,7 @@ def _europe(device):
     return model
 
 
-class MobiusEuropeTests(unittest.TestCase):
+class AngularStateMessageTests(unittest.TestCase):
     def test_retired_architecture_fields_are_rejected_at_configuration_and_load(self):
         axes = dict(state_l_max=_ORDER, angular_channels=_CHANNELS, message_layers=_LAYERS)
         for name, value in (("message_mode", "equivariant"), ("vector_channels", _CHANNELS),
@@ -67,12 +67,12 @@ class MobiusEuropeTests(unittest.TestCase):
 
     def test_restrict_matches_independent_models_with_one_shared_state_dict(self):
         device = _device()
-        europe = _europe(device).eval()
-        weights = europe.state_dict()
+        full_model = _angular_message_model(device).eval()
+        weights = full_model.state_dict()
         cases = (
-            ("Earth", False, False, 0, 0),
-            ("Mars", True, False, _ORDER, 0),
-            ("Moon", False, True, 0, _LAYERS),
+            ("local-invariant", False, False, 0, 0),
+            ("local-angular", True, False, _ORDER, 0),
+            ("scalar-state-messages", False, True, 0, _LAYERS),
         )
         batches = (_batch(device), _without_angular_neighbors(_batch(device)),
                    _batch(device, empty=True))
@@ -82,7 +82,7 @@ class MobiusEuropeTests(unittest.TestCase):
                                         message_layers=layers), device).eval()
                 shared = {key: weights[key] for key in reference.state_dict()}
                 reference.load_state_dict(shared, strict=True)
-                restricted = europe.restrict_europe(angular_state=angular, messages=messages)
+                restricted = full_model.extract_submodel(angular_state=angular, messages=messages)
                 self.assertFalse(restricted.training)
                 self.assertEqual(restricted.state_dict().keys(), shared.keys())
                 for key, tensor in restricted.state_dict().items():
@@ -93,11 +93,11 @@ class MobiusEuropeTests(unittest.TestCase):
                         for key in ("energy", "energies", "forces", "virial"):
                             _assert_same_prediction(actual[key], expected[key])
                     restricted.q_scaler.zero_()
-                    self.assertTrue((europe.q_scaler > 0).all())
+                    self.assertTrue((full_model.q_scaler > 0).all())
 
     def test_full_model_matches_geometry_autograd_and_respects_reflections(self):
         device = _device()
-        model = _europe(device).eval()
+        model = _angular_message_model(device).eval()
         batch = _batch(device)
         actual = model(batch)
         expected = _geometry_reference(model, batch)
@@ -116,9 +116,9 @@ class MobiusEuropeTests(unittest.TestCase):
                                    reflection @ virial @ reflection.T,
                                    rtol=2e-7, atol=2e-8)
 
-    def test_full_block_with_no_angular_history_reproduces_moon_message(self):
+    def test_full_block_with_no_angular_history_reproduces_base_message_update(self):
         device = _device()
-        model = _europe(device).eval()
+        model = _angular_message_model(device).eval()
         batch = _batch(device)
         state = model.descriptor.compute_state(batch)
         edge = state.radial
@@ -141,7 +141,7 @@ class MobiusEuropeTests(unittest.TestCase):
 
     def test_full_energy_uses_local_transient_and_persistent_parameters(self):
         device = _device()
-        model = _europe(device).train()
+        model = _angular_message_model(device).train()
         batch = {**_batch(device), "compute_forces": False, "compute_virial": False}
         model(batch)["energy"].sum().backward()
         weights = [model.direction_encoder.projections[0].weight,
@@ -156,7 +156,7 @@ class MobiusEuropeTests(unittest.TestCase):
 
     def test_empty_edges_keep_all_full_model_parameters_in_training_graph(self):
         device = _device()
-        model = _europe(device).train()
+        model = _angular_message_model(device).train()
         actual = model(_batch(device, empty=True))
         sum(actual[key].square().sum() for key in ("energy", "forces", "virial")).backward()
         for name, parameter in model.named_parameters():
@@ -167,13 +167,13 @@ class MobiusEuropeTests(unittest.TestCase):
 
     def test_two_axis_checkpoints_remain_canonical_after_load_and_resave(self):
         device = _device()
-        full = _europe(device).eval()
+        full = _angular_message_model(device).eval()
         batch = _batch(device)
         cases = (
             (full, _ORDER, _LAYERS),
-            (full.restrict_europe(angular_state=False), 0, _LAYERS),
-            (full.restrict_europe(messages=False), _ORDER, 0),
-            (full.restrict_europe(angular_state=False, messages=False), 0, 0),
+            (full.extract_submodel(angular_state=False), 0, _LAYERS),
+            (full.extract_submodel(messages=False), _ORDER, 0),
+            (full.extract_submodel(angular_state=False, messages=False), 0, 0),
         )
         with TemporaryDirectory() as directory:
             for original, order, layers in cases:

@@ -51,8 +51,13 @@ class NativeExportTests(unittest.TestCase):
     def test_export_preserves_all_weights_scaler_elements_and_zbl(self):
         flexible = dict(rc_inner=0.0, rc_outer=0.0, flexible=True,
                         parameters=[[0.5, 1.8, .18, 3.2, .51, .94, .28, .40, .03, .20]] * 3)
-        cases = (("Earth", 0, 0, 2), ("Mars", 2, 0, 3), ("Moon", 0, 2, 2),
-                 ("scalar without vectors", 0, 2, 0), ("Europe", 4, 2, 2))
+        cases = (
+            ("local-invariant", 0, 0, 2),
+            ("local-angular", 2, 0, 3),
+            ("scalar-state-messages", 0, 2, 2),
+            ("scalar messages without vectors", 0, 2, 0),
+            ("angular-state-messages", 4, 2, 2),
+        )
         for label, order, layers, channels in cases:
             for dtype in (torch.float32, torch.float64):
                 for zbl in (None, [1.0, 2.0], flexible):
@@ -86,7 +91,7 @@ class NativeExportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for angular, messages, order, layers in cases:
                 with self.subTest(angular=angular, messages=messages):
-                    model = full.restrict_europe(angular_state=angular, messages=messages)
+                    model = full.extract_submodel(angular_state=angular, messages=messages)
                     path = export_model(model, Path(directory) / "reduced.txt")
                     schema, _, ints, _, _ = _read_export(path)
                     self.assertEqual((schema, ints["state_l_max"], ints["message_layers"],

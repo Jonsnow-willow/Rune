@@ -21,7 +21,12 @@ from rune.runtime.checkpoint import read_checkpoint
 from rune.training.potential import GradientTrainer
 
 
-_VARIANTS = {"Earth": (0, 0), "Mars": (2, 0), "Moon": (0, 2), "Europe": (2, 2)}
+_VARIANTS = {
+    "local-invariant": (0, 0),
+    "local-angular": (2, 0),
+    "scalar-state-messages": (0, 2),
+    "angular-state-messages": (2, 2),
+}
 
 
 class InitializationTests(unittest.TestCase):
@@ -30,7 +35,7 @@ class InitializationTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
-    def make_run(self, name, *, variant="Earth", seed=73):
+    def make_run(self, name, *, variant="local-invariant", seed=73):
         path = self.root / name
         path.mkdir()
         order, layers = _VARIANTS[variant]
@@ -128,7 +133,7 @@ seed = {seed}
             )
             for index, variant in enumerate(_VARIANTS)
         ]
-        # Earth contains the descriptor, trunk and readout shared by all four models.
+        # The local invariant model contains the descriptor, trunk and readout common to every variant.
         for state in states[1:]:
             for name, value in states[0].items():
                 torch.testing.assert_close(value, state[name], rtol=0, atol=0, msg=name)

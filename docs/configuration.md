@@ -71,7 +71,7 @@ New checkpoints and native exports record these axes directly.
 | Earth | 0 | 0 | Local invariant descriptor |
 | Mars | positive | 0 | Local angular moments contracted into scalars |
 | Moon | 0 | positive | Transient vectors contracted within each block |
-| Titan | positive | positive | Local angular moments, Moon vectors and persistent angular states |
+| Titan | positive | positive | Local angular moments, Cartesian vector messages and persistent angular states |
 
 The settings below control the modules that each variant actually evaluates.
 
@@ -99,16 +99,16 @@ order to zero preserves the descriptor's local angular invariants and Moon's
 transient vector branch.
 
 For a shared-weight comparison, load a Titan checkpoint and use
-`restrict_europe()` in memory. Each result is an independent model, including
+`extract_submodel()` in memory. Each result is an independent model, including
 its descriptor scaler.
 
 ```python
 from rune.potential.plugin import load_model
 
-titan = load_model("checkpoints/best.pt", device="cpu")
-earth = titan.restrict_europe(angular_state=False, messages=False)
-mars = titan.restrict_europe(messages=False)
-moon = titan.restrict_europe(angular_state=False)
+full_model = load_model("checkpoints/best.pt", device="cpu")
+local_invariant = full_model.extract_submodel(angular_state=False, messages=False)
+local_angular = full_model.extract_submodel(messages=False)
+scalar_state_messages = full_model.extract_submodel(angular_state=False)
 ```
 
 The same checkpoint can also be exported for GPUMD. Loading a historical

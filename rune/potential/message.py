@@ -222,8 +222,8 @@ class MessageBlock(nn.Module):
         return self._update_hidden(hidden, scalar, vector.square().sum(dim=-1))
 
 
-class EuropeBlock(MessageBlock):
-    """Extend Moon's scalar and Cartesian messages with persistent angular state.
+class AngularStateMessageBlock(MessageBlock):
+    """Extend scalar and Cartesian vector messages with persistent angular state.
 
     The state and edge harmonics use the descriptor's orthonormal real basis.
     The first three components of that basis are k*(z, x, y), where
@@ -233,12 +233,12 @@ class EuropeBlock(MessageBlock):
     def __init__(self, *, l_max: int, **message_params):
         super().__init__(**message_params)
         if self.angular_channels <= 0 or l_max <= 0:
-            raise ValueError("Europe requires positive angular channels and l_max.")
+            raise ValueError("Angular-state messages require positive angular_channels and l_max.")
         self.l_max = int(l_max)
         self.l1_scale = math.sqrt(C3B_VALUES[0])
         channels = self.angular_channels
         message_dim = self.group_gate.in_features
-        # One transport gate per order. Moon already supplies l=1 injection.
+        # Each order has a transport gate. The Cartesian vector supplies the l=1 injection.
         self.direction_gates = nn.Linear(
             message_dim + 2 * self.l_max * channels, (2 * self.l_max - 1) * channels
         )
@@ -294,12 +294,12 @@ class EuropeBlock(MessageBlock):
                 updated.append(
                     state.scatter_add(0, center[:, None, None].expand_as(message), message)
                 )
-            # Convert the shared Cartesian sum only after the Moon channel mix.
+            # Convert the Cartesian vector to the l=1 basis after channel mixing.
             updated[0] = updated[0] + self.l1_scale * vector.roll(1, dims=-1)
         else:
             updated = list(states)
 
-        # Moon's trained update expects a Cartesian squared norm.
+        # The shared scalar update expects a squared norm in Cartesian units.
         l1_norm = updated[0].square().sum(dim=-1) / self.l1_scale**2
         extra = None
         if self.higher_order_update is not None:

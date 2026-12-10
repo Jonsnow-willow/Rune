@@ -229,7 +229,7 @@ void scalar_aggregate_backward(const Edges& e,const Tensor& logits,const Tensor&
   }
 }
 
-// Both Moon and Europe use these Cartesian messages before the angular readout.
+// The mixed Cartesian vector supplies a scalar invariant or an l=1 state update.
 Tensor vector_aggregate(const Edges& e, const Tensor& logits, const EdgeGeometry& geometry,
                         const Tensor& source, const Tensor& mix) {
   const int channels = source.cols;

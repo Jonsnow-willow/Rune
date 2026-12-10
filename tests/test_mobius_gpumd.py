@@ -31,7 +31,12 @@ from rune.potential.model import Mobius
 from rune.potential.plugin import load_model, resolve_params
 
 
-ARCHITECTURES = {"earth": (0, 0), "mars": (4, 0), "moon": (0, 2), "europe": (4, 2)}
+ARCHITECTURES = {
+    "local-invariant": (0, 0),
+    "local-angular": (4, 0),
+    "scalar-state-messages": (0, 2),
+    "angular-state-messages": (4, 2),
+}
 
 
 def model_for(mode, **changes):
@@ -222,18 +227,18 @@ class NativeGPUMDTests(unittest.TestCase):
                 self.run_model(model, atoms, mode+"-empty")
 
     def test_angular_cutoff_above_radial_and_zbl(self):
-        for mode in ("europe", "mars"):
+        for mode in ("angular-state-messages", "local-angular"):
             with self.subTest(mode=mode):
                 model = model_for(mode, rcut_radial=3., rcut_angular=4.2,
                                   zbl=[.8,2.8], state_l_max=2)
                 self.run_model(model, self.small_atoms(), mode+"-angular-zbl")
 
-    def test_europe_first_order_only(self):
-        model = model_for("europe", state_l_max=1, rcut_radial=3., rcut_angular=4.2)
-        self.run_model(model, self.small_atoms(), "europe-l1")
+    def test_first_order_angular_state_messages(self):
+        model = model_for("angular-state-messages", state_l_max=1, rcut_radial=3., rcut_angular=4.2)
+        self.run_model(model, self.small_atoms(), "first-order-angular-messages")
 
     def test_rejects_unsupported_native_formats(self):
-        model = model_for("europe")
+        model = model_for("angular-state-messages")
         for schema in (1, 2):
             with self.subTest(schema=schema):
                 output = self.run_model(
@@ -267,7 +272,7 @@ class NativeGPUMDTests(unittest.TestCase):
     def test_descriptor_derivatives_across_angular_orders(self):
         for order in (1, 2, 6, 8):
             with self.subTest(order=order):
-                model = model_for("europe", l_max=order,
+                model = model_for("angular-state-messages", l_max=order,
                     state_l_max=min(order, 3),
                     l_max_4body=2 if order >= 2 else 0,
                     has_q_112=int(order >= 2), has_q_123=int(order >= 3),
@@ -279,7 +284,7 @@ class NativeGPUMDTests(unittest.TestCase):
         # recurrences in the same FP64 energy/force/virial reference check.
         for channels in (2, 3, 5, 17, 33):
             with self.subTest(channels=channels):
-                model = model_for("earth", n_max_radial=channels-1,
+                model = model_for("local-invariant", n_max_radial=channels-1,
                     n_max_angular=channels-1, basis_size_radial=20,
                     basis_size_angular=18)
                 self.run_model(model, self.small_atoms(), f"radial-channels-{channels}")
@@ -327,36 +332,38 @@ class NativeGPUMDTests(unittest.TestCase):
     def test_mixed_pbc_and_additional_model_options(self):
         small = self.small_atoms()
         small.pbc = [True, False, True]
-        self.run_model(model_for("earth", activation="gelu"), small, "mixed-small-gelu")
-        self.run_model(model_for("mars", activation="gelu"),
+        self.run_model(model_for("local-invariant", activation="gelu"), small, "mixed-small-gelu")
+        self.run_model(model_for("local-angular", activation="gelu"),
                        small, "mixed-local-equivariant-gelu")
         large = self.small_atoms()
         large.set_cell([[20.,.2,.4],[0.,20.5,.3],[.2,0.,21.]])
         large.pbc = [True, False, True]
-        self.run_model(model_for("moon", angular_channels=0), large, "mixed-large-vector0")
+        self.run_model(model_for("scalar-state-messages", angular_channels=0), large, "mixed-large-vector0")
         coefficients = [.18175,3.1998,.50986,.94229,.28022,.4029,.02817,.20162]
         zbl = dict(rc_inner=0., rc_outer=0., flexible=True,
                    parameters=[[.5,2.8,*coefficients]]*3)
-        self.run_model(model_for("europe", zbl=zbl), small, "flexible-zbl")
+        self.run_model(model_for("angular-state-messages", zbl=zbl), small, "flexible-zbl")
 
     def test_heat_current_is_rejected_outside_local_mode(self):
-        for mode in ("moon", "europe", "mars"):
+        for mode in ("scalar-state-messages", "angular-state-messages", "local-angular"):
             with self.subTest(mode=mode):
                 output = self.run_model(model_for(mode), self.small_atoms(), mode+"-heat",
                     extra="compute_hnemd 1 0.001 0 0\n", expect_failure=True)
                 self.assertIn("support heat-current/HNEMD", output)
-        output = self.run_model(model_for("europe"),self.small_atoms(),"eq-compute-jp",
-            extra="compute 1 1 jp\n",expect_failure=True)
+        output = self.run_model(
+            model_for("angular-state-messages"), self.small_atoms(), "angular-state-messages-compute-jp",
+            extra="compute 1 1 jp\n", expect_failure=True,
+        )
         self.assertIn("support heat-current/HNEMD",output)
 
     def test_neighbor_capacity_is_rejected(self):
-        output = self.run_model(model_for("earth",max_neighbors_radial=1),self.small_atoms(),
+        output = self.run_model(model_for("local-invariant",max_neighbors_radial=1),self.small_atoms(),
                                 "neighbor-capacity",expect_failure=True)
         self.assertIn("neighbor capacity exceeded",output)
 
     def test_message_layers_require_message_weights(self):
         output = self.run_model(
-            model_for("mars"), self.small_atoms(), "local-equivariant-layers",
+            model_for("local-angular"), self.small_atoms(), "local-equivariant-layers",
             expect_failure=True,
             edit_model_text=lambda text: text.replace("\nmessage_layers 0\n", "\nmessage_layers 1\n"),
         )
@@ -365,12 +372,12 @@ class NativeGPUMDTests(unittest.TestCase):
     def test_trained_checkpoint_weights_and_runtime_dimensions(self):
         from test_mobius_local_equivariant import train_potential_checkpoint
 
-        with run_directory("europe-training") as path:
+        with run_directory("angular-state-message-training") as path:
             checkpoint = train_potential_checkpoint(
                 path, message_layers=2, message_dim=11, message_groups=3, angular_channels=4,
             )
             model = load_model(checkpoint, device="cpu").double().eval()
-            self.run_model(model, self.small_atoms(), "trained-europe")
+            self.run_model(model, self.small_atoms(), "trained-angular-state-messages")
 
     def test_trained_local_equivariant_checkpoint(self):
         from test_mobius_local_equivariant import train_potential_checkpoint
@@ -383,7 +390,7 @@ class NativeGPUMDTests(unittest.TestCase):
     def test_positions_outside_multiple_periods(self):
         atoms=Atoms("FeCFeC",positions=[[1.,1.,1.],[64.7,1.,1.],[8.,8.,8.],[-55.8,8.,8.]],
                     cell=[20.9,20.9,20.9],pbc=True)
-        self.run_model(model_for("europe"),atoms,"unwrapped-large")
+        self.run_model(model_for("angular-state-messages"), atoms, "unwrapped-large")
 
     def test_existing_gpumd_lj_potential_still_runs(self):
         upstream = Path(os.environ["RUNE_GPUMD_BINARY"]).resolve().parents[1]

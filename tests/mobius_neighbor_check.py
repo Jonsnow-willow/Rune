@@ -117,7 +117,7 @@ def main():
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--prepare-only", action="store_true")
-    modes = ("earth", "mars", "moon", "europe")
+    modes = ("local-invariant", "local-angular", "scalar-state-messages", "angular-state-messages")
     parser.add_argument("--modes", nargs="+", choices=modes, default=modes)
     args = parser.parse_args()
     if not args.prepare_only and args.binary is None:
