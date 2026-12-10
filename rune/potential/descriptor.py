@@ -474,6 +474,13 @@ class RadialDescriptor(nn.Module):
         return g
 
 
+def validate_second_order_invariants(l_max: int, *, has_q_222: int, has_q_112: int) -> None:
+    if l_max < 2 and has_q_222:
+        raise ValueError("q_222 (enabled by l_max_4body) requires descriptor l_max >= 2.")
+    if l_max < 2 and has_q_112:
+        raise ValueError("q_112 (enabled by has_q_112) requires descriptor l_max >= 2.")
+
+
 class AngularDescriptor(nn.Module):
     def __init__(
         self,
@@ -501,6 +508,7 @@ class AngularDescriptor(nn.Module):
         self.has_q_123 = int(has_q_123 > 0)
         self.has_q_233 = int(has_q_233 > 0)
         self.has_q_134 = int(has_q_134 > 0)
+        validate_second_order_invariants(l_max, has_q_222=self.has_q_222, has_q_112=self.has_q_112)
         if (self.has_q_123 or self.has_q_233) and self.L_max < 3:
             raise ValueError("q_123 and q_233 require l_max >= 3.")
         if self.has_q_134 and self.L_max < 4:
@@ -662,8 +670,6 @@ class AngularDescriptor(nn.Module):
             q_list.append(q)
 
         if self.has_q_222:
-            if self.L_max < 2:
-                raise ValueError("L_max must be >= 2 to include 4-body descriptors.")
             s3 = s[..., 3]
             s4 = s[..., 4]
             s5 = s[..., 5]
@@ -694,8 +700,6 @@ class AngularDescriptor(nn.Module):
             q_list.append(q5)
 
         if self.has_q_112:
-            if self.L_max < 2:
-                raise ValueError("L_max must be >= 2 to include q_112.")
             s10, s11r, s11i = s[..., 0], s[..., 1], s[..., 2]
             s20, s21r, s21i = s[..., 3], s[..., 4], s[..., 5]
             s22r, s22i = s[..., 6], s[..., 7]

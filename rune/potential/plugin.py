@@ -11,6 +11,7 @@ from .architecture import (
     NETWORK_DEFAULTS,
     validate_interaction_params,
 )
+from .descriptor import validate_second_order_invariants
 from .model import Mobius
 
 
@@ -20,6 +21,9 @@ PLUGIN_NAME = "mobius-force-field"
 def resolve_params(values: dict) -> dict:
     resolved = _resolve_descriptor_config(values)
     validate_interaction_params(resolved)
+    validate_second_order_invariants(
+        resolved["l_max"], has_q_222=resolved["has_q_222"], has_q_112=resolved["has_q_112"]
+    )
     for name in ("hidden_dim", "ffn_dim", "message_dim", "pair_dim", "message_groups"):
         if (
             not isinstance(resolved[name], int)

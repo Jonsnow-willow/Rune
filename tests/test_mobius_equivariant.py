@@ -16,6 +16,7 @@ import unittest
 
 import torch
 
+from rune.potential.descriptor import AngularDescriptor
 from rune.potential.model import Mobius
 from rune.potential.plugin import PLUGIN_NAME, load_model, resolve_params
 
@@ -421,6 +422,29 @@ class MobiusEquivariantTests(unittest.TestCase):
         for changes, field in cases:
             with self.subTest(**changes), self.assertRaisesRegex(ValueError, field):
                 _params(**changes)
+
+    def test_second_order_descriptor_terms_require_second_order_moments(self):
+        base = {"elements": ["Fe", "C"], "state_l_max": 1}
+        for settings, term in (
+            ({}, "q_222|l_max_4body"),
+            ({"l_max_4body": 0, "has_q_112": 1}, "q_112"),
+        ):
+            with self.subTest(settings=settings):
+                recipe = {**base, **settings}
+                valid = resolve_params({**recipe, "l_max": 2})
+                Mobius(valid)
+                with self.assertRaisesRegex(ValueError, term):
+                    resolve_params({**recipe, "l_max": 1})
+                with self.assertRaisesRegex(ValueError, term):
+                    Mobius({**valid, "l_max": 1})
+                with self.assertRaisesRegex(ValueError, term):
+                    AngularDescriptor(
+                        n_types=2, n_desc=2, k_max=2, r_c=4.0, l_max=1,
+                        has_q_222=valid["has_q_222"], has_q_112=valid["has_q_112"],
+                    )
+
+        model = _model(self.device, l_max=1, state_l_max=1, l_max_4body=0).eval()
+        self.assertTrue(torch.isfinite(model(_batch(self.device))["energy"]).all())
 
 
 if __name__ == "__main__":
