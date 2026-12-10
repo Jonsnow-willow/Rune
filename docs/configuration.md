@@ -17,7 +17,8 @@ my-run/
 └── test.xyz       # optional
 ```
 
-This example trains Titan on silicon and oxygen. Adjust the element list and cutoffs for your data.
+This example trains a silicon–oxygen potential with second-order angular
+states and two message layers. Adjust the element list and cutoffs for your data.
 
 ```toml
 [model]
@@ -62,58 +63,32 @@ device = "auto"
 
 ## Möbius architectures
 
-Select the persistent angular order with `state_l_max` and the number of
-hidden-state exchanges with `message_layers` in `[model.params]`.
-New checkpoints and native exports record these axes directly.
+Set `state_l_max` and `message_layers` in `[model.params]`. All configurations
+use the local invariant descriptor, scalar encoder and atomic energy head.
 
-| Model | `state_l_max` | `message_layers` | Angular information used |
-|---|---:|---:|---|
-| Earth | 0 | 0 | Local invariant descriptor |
-| Mars | positive | 0 | Local angular moments contracted into scalars |
-| Moon | 0 | positive | Transient vectors contracted within each block |
-| Titan | positive | positive | Local angular moments, Cartesian vector messages and persistent angular states |
+| `state_l_max` | `message_layers` | Computation after the scalar encoder |
+| ---: | ---: | --- |
+| 0 | 0 | Read the atomic energy directly from the scalar state. |
+| Positive | 0 | Project each atom's angular moments and update its scalar state from their squared norms. |
+| 0 | Positive | Exchange grouped scalar messages. Each layer also contracts its transient vectors when `angular_channels > 0`. |
+| Positive | Positive | Start with the local angular update. Each layer exchanges scalar messages, transports angular states and injects edge harmonics at every retained order. |
 
-The settings below control the modules that each variant actually evaluates.
+`state_l_max` is bounded by the descriptor's `l_max`. Setting it to zero
+preserves the descriptor's local angular invariants. For positive orders,
+`angular_channels` gives the number of channels per order and must be
+positive. For scalar states with message layers, it sets the transient vector
+width and can be zero. The default is 8.
 
-| Module | Used by | Settings |
-| --- | --- | --- |
-| Descriptor, scalar encoder and energy head | All four | Element order, cutoffs and basis, `hidden_dim`, `blocks`, `ffn_dim`, activation and normalization |
-| Local angular projection and scalar update | Mars, Titan | `state_l_max`, `angular_channels`, `message_dim` (width of the local update) |
-| Scalar messages and transient vectors | Moon, Titan | `message_layers`, `message_groups`, `message_dim`, `pair_dim`, `message_basis_size`, `message_cutoff`, `angular_channels` |
-| Angular transport between atoms | Titan | Uses the same orders, width and message depth as the preceding modules |
+`message_dim` sets the width of the local angular update and of the message
+blocks when enabled. With positive `message_layers`, configure the edge
+embedding and scalar messages using `message_groups`, `pair_dim`,
+`message_basis_size` and `message_cutoff`. Checkpoints and native exports
+store these settings with the weights.
 
-For example, with `plugin = "rune.potential"` in `[model]`, these settings build Titan:
-
-```toml
-[model.params]
-elements = ["Fe", "C"]
-state_l_max = 4
-angular_channels = 32
-message_layers = 2
-```
-
-`angular_channels` sets the common channel width (default 8). Moon can use
-zero channels for scalar-only messages. A positive `state_l_max` requires
-positive width and is limited by the descriptor's `l_max`. Setting the state
-order to zero preserves the descriptor's local angular invariants and Moon's
-transient vector branch.
-
-For a shared-weight comparison, load a Titan checkpoint and use
-`extract_submodel()` in memory. Each result is an independent model, including
-its descriptor scaler.
-
-```python
-from rune.potential.plugin import load_model
-
-full_model = load_model("checkpoints/best.pt", device="cpu")
-local_invariant = full_model.extract_submodel(angular_state=False, messages=False)
-local_angular = full_model.extract_submodel(messages=False)
-scalar_state_messages = full_model.extract_submodel(angular_state=False)
-```
-
-The same checkpoint can also be exported for GPUMD. Loading a historical
-Möbius-OAM checkpoint requires a separate migration. The archived EQ weights
-were trained with a different message kernel from Titan.
+The current angular-state message kernel requires weights trained with
+per-order harmonic injection. The archived Möbius-OAM EQ checkpoint and
+checkpoints trained with the earlier Cartesian first-order injection use
+different kernels.
 
 ## Shared sections and defaults
 

@@ -243,9 +243,15 @@ class NativeGPUMDTests(unittest.TestCase):
             with self.subTest(schema=schema):
                 output = self.run_model(
                     model, self.small_atoms(), f"unsupported-schema-{schema}", expect_failure=True,
-                    edit_model_text=lambda text: text.replace("schema 3\n", f"schema {schema}\n"),
+                    edit_model_text=lambda text: text.replace("schema 4\n", f"schema {schema}\n"),
                 )
                 self.assertIn("unsupported native schema", output)
+
+        output = self.run_model(
+            model, self.small_atoms(), "legacy-angular-state", expect_failure=True,
+            edit_model_text=lambda text: text.replace("schema 4\n", "schema 3\n"),
+        )
+        self.assertIn("schema 3 uses the previous first-order", output)
 
         def add_kernel_marker(text):
             lines = text.splitlines(keepends=True)
@@ -270,10 +276,10 @@ class NativeGPUMDTests(unittest.TestCase):
                     self.small_atoms(), mode+"-warp-tail")
 
     def test_descriptor_derivatives_across_angular_orders(self):
-        for order in (1, 2, 6, 8):
+        for order in (1, 2, 4, 6, 8):
             with self.subTest(order=order):
                 model = model_for("angular-state-messages", l_max=order,
-                    state_l_max=min(order, 3),
+                    state_l_max=order,
                     l_max_4body=2 if order >= 2 else 0,
                     has_q_112=int(order >= 2), has_q_123=int(order >= 3),
                     has_q_233=int(order >= 3), has_q_134=int(order >= 4))
@@ -365,7 +371,9 @@ class NativeGPUMDTests(unittest.TestCase):
         output = self.run_model(
             model_for("local-angular"), self.small_atoms(), "local-equivariant-layers",
             expect_failure=True,
-            edit_model_text=lambda text: text.replace("\nmessage_layers 0\n", "\nmessage_layers 1\n"),
+            edit_model_text=lambda text: text.replace("schema 3\n", "schema 4\n").replace(
+                "\nmessage_layers 0\n", "\nmessage_layers 1\n"
+            ),
         )
         self.assertIn("missing or incorrectly shaped tensor 'message_blocks.0.", output)
 

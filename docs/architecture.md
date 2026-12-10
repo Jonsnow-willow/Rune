@@ -77,48 +77,38 @@ weights.
 
 Forces and virials are derived from this same energy. The PyTorch path uses
 automatic differentiation for network partial derivatives and analytical
-contraction for descriptor geometry. Moon and Titan also contribute explicit edge
-derivatives from message passing. Mars and Titan include derivatives through
-their angular states. These paths are combined in
-[`model.py`](../rune/potential/model.py), rather than fitting a separate force
-output. RUNE returns a nine-component virial per structure; its ASE interface
-converts the total virial to stress using $\boldsymbol\sigma=-\mathbf W/V$.
+contraction for descriptor geometry. Message layers contribute derivatives
+through edge vectors. A positive `state_l_max` adds derivatives through the
+angular moments used to initialize the state. RUNE combines these paths and
+returns a nine-component virial per structure. Its ASE interface converts the
+total virial to stress using $\boldsymbol\sigma=-\mathbf W/V$.
+[`model.py`](../rune/potential/model.py)
 
 ## Möbius variants
 
-| Node representation | Local | With hidden-state messages |
-| --- | --- | --- |
-| Scalar between blocks (`state_l_max = 0`) | Earth | Moon |
-| Scalar and angular (`state_l_max > 0`) | Mars | Titan |
+`message_layers` controls how many times atoms exchange hidden features.
+With zero layers, the energy head reads each atom's local state. With a
+positive depth, each layer aggregates grouped scalar messages over the radial
+neighbor list.
 
-Set `message_layers = 0` for local models and a positive depth for message
-passing. All four use geometric neighbors in the descriptor. The shared width
-`angular_channels` sets the number of angular channels in Mars and Titan
-and the number of transient vector channels in Moon.
+When `state_l_max = 0`, each layer passes only scalar states to the next.
+If `angular_channels > 0`, the layer aggregates neighbor scalar features
+along the unit edge vectors. It mixes these transient vector channels and
+feeds their squared norms into the scalar update.
 
-Earth, Mars, Moon and Titan share the descriptor, scalar encoder and energy
-head. Mars's angular encoder mixes radial channels independently at each
-order, and its atomwise update reads squared norms. Titan's first operation
-after the shared encoder is the same local angular update. The resulting angular
-state also initializes its message blocks.
+When `state_l_max > 0`, each atom projects its local angular moments into
+`angular_channels` channels at each order from 1 through `state_l_max`.
+The projection mixes radial channels independently at each order. The squared
+norms update the local scalar state, and the projected moments initialize the
+angular states for message passing.
 
-Moon and Titan use the same edge kernel and parameter shapes for grouped
-scalar messages and the mixed Cartesian vector `v` in each block. At
-first order Titan adds `v` to the previous state and the gated sum of
-neighbor states. Higher orders receive gated neighbor states and edge
-harmonics. Angular gates read the shared edge embedding and the projections
-of the endpoint states onto the edge harmonics. The updated first-order norm
-feeds the shared scalar update. Higher-order norms add a bias-free projection to
-the same update's preactivation.
-
-The descriptor's orthonormal first-order basis is `k*(z,x,y)`, with
-`k = sqrt(3/(4π))`. Titan applies that map to the Cartesian message
-before adding it to the state and divides the resulting squared norm by
-`k²` before the scalar update.
-
-Removing the message blocks leaves Mars's local update. Removing the angular
-state leaves Moon's transient vector calculation at every layer. Removing
-both leaves Earth. [Configuration and shared-weight restrictions](configuration.md#möbius-architectures)
+Each angular-state message layer adds two contributions at every retained
+order. One transports channel-mixed neighbor states of the same order. The
+other injects the edge spherical harmonics of that order. Their gates read
+the edge embedding and the projections of both endpoint states onto the edge
+harmonics. The scalar update combines the grouped scalar message with the
+squared norms of all updated angular states in the orthonormal basis.
+[`message.py`](../rune/potential/message.py)
 
 ## ASE and native GPUMD deployment
 
@@ -140,9 +130,9 @@ and the transposed atomic-virial conventions between RUNE and GPUMD. See the
 
 The native interface rejects neighbor overflow, unsupported partial-system
 potential assignments and intermediate workloads outside its 32-bit indexing
-range. The native Earth variant is the only one that currently accepts the
-heat-current observables `compute_hac`, `compute_hnemd`, `compute_hnemdec`,
-`compute_shc`, and `compute ... jp`.
+range. Heat-current observables require `state_l_max = 0` and
+`message_layers = 0`. These include `compute_hac`, `compute_hnemd`,
+`compute_hnemdec`, `compute_shc` and `compute ... jp`.
 Interface parity covers energy, forces and total virial. Validation of the
 atomic heat-current partition and long-time transport requires separate tests.
 

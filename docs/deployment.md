@@ -25,10 +25,12 @@ export_model(model, "runs/gpumd/mobius.txt")
 PY
 ```
 
-The exporter creates the output directory. Earth, Mars, Moon and Titan
-use the same schema 3 format. The file stores `state_l_max`, `message_layers`
-and `angular_channels` alongside the weights. Deploy it with the adapter
-from this branch.
+The exporter creates the output directory and stores `state_l_max`,
+`message_layers` and `angular_channels` alongside the weights. With both
+`state_l_max > 0` and `message_layers > 0`, it writes schema 4 for per-order
+transport and harmonic injection. With either setting at zero, it writes
+schema 3. To run an older schema 3 export with both settings positive, use
+the adapter version that produced it.
 
 ## Compile GPUMD with Möbius
 
@@ -91,5 +93,5 @@ virials, including periodic images in small cells and the configured ZBL term.
 Partial-system potential assignments are not supported. Exceeding a configured
 neighbor limit produces an error rather than silently truncating the list.
 Heat-current observables (`compute_hac`, `compute_hnemd`, `compute_hnemdec`,
-`compute_shc`, and `compute ... jp`) are available for Earth. The other Möbius
-variants require separate validation of their atomic heat-current partition.
+`compute_shc` and `compute ... jp`) require `state_l_max = 0` and
+`message_layers = 0`.

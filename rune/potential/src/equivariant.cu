@@ -1,5 +1,5 @@
 // Persistent angular channels: all m components of each angular order share
-// channel maps and scalar gates, exactly as in equivariant.py.
+// channel maps and scalar gates.
 #include "kernels.cuh"
 #include <cmath>
 
@@ -64,17 +64,14 @@ __global__ void probes_kernel(int count,int channels,int maximum,int components,
 
 __global__ void direction_update_kernel(int count,int channels,int maximum,int components,
     const int* center,const int* neighbor,const double* mixed,const double* harmonics,
-    const double* logits,int gate_width,const double* cutoff,double* target) {
+    const double* logits,const double* cutoff,double* target) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if(k>=size_t(count)*maximum*channels) return;
   int c=k%channels,l=(k/channels)%maximum+1,e=k/(maximum*channels);
   int angular_width=maximum*channels,offset=(l-1)*channels+c;
-  // The Cartesian vector supplies the first-order injection. Harmonic
-  // injection gates start at order 2.
-  const bool inject = l > 1;
-  const size_t index = size_t(e)*gate_width+offset;
+  const size_t index = size_t(e)*2*angular_width+offset;
   double a=tanh(logits[index]);
-  double b=inject ? tanh(logits[index+gate_width-angular_width]) : 0.0;
+  double b=tanh(logits[index+angular_width]);
   for(int m=l*l-1;m<(l+1)*(l+1)-1;++m) {
     double message=cutoff[e]*(a*mixed[(size_t(neighbor[e])*channels+c)*components+m]
       +b*harmonics[size_t(e)*components+m]);
@@ -82,22 +79,8 @@ __global__ void direction_update_kernel(int count,int channels,int maximum,int c
   }
 }
 
-// Y_1 uses scale * (z,x,y). This is the linear map from a Cartesian vector into
-// that basis and its transpose for propagating the force/virial adjoint.
-template <bool Backward>
-__global__ void cartesian_l1_kernel(size_t count,int components,const double* scale,
-    const double* source,double* target) {
-  size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
-  if (k>=count) return;
-  const int component=k%3;
-  const size_t angular=(k/3)*components+component;
-  const size_t cartesian=(k/3)*3+(component+2)%3;
-  if (Backward) target[cartesian]=scale[0]*source[angular];
-  else target[angular]+=scale[0]*source[cartesian];
-}
-
 __global__ void invariants_kernel(int atoms,int channels,int maximum,int components,
-    const double* direction,double* invariants,const double* l1_scale=nullptr) {
+    const double* direction,double* invariants) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if(k>=size_t(atoms)*maximum*channels) return;
   int c=k%channels,l=(k/channels)%maximum+1,i=k/(maximum*channels);
@@ -105,17 +88,16 @@ __global__ void invariants_kernel(int atoms,int channels,int maximum,int compone
   for(int m=l*l-1;m<(l+1)*(l+1)-1;++m) {
     double v=direction[(size_t(i)*channels+c)*components+m]; sum+=v*v;
   }
-  invariants[k]=(l==1 && l1_scale) ? sum/(l1_scale[0]*l1_scale[0]) : sum;
+  invariants[k]=sum;
 }
 
 template <bool Accumulate>
 __global__ void invariants_backward_kernel(int atoms,int channels,int maximum,int components,
-    const double* direction,const double* dinvariants,const double* downstream,double* result,
-    const double* l1_scale=nullptr) {
+    const double* direction,const double* dinvariants,const double* downstream,double* result) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if(k>=size_t(atoms)*maximum*channels) return;
   int c=k%channels,l=(k/channels)%maximum+1,i=k/(maximum*channels);
-  const double grad=(l==1 && l1_scale) ? dinvariants[k]/(l1_scale[0]*l1_scale[0]) : dinvariants[k];
+  const double grad=dinvariants[k];
   for(int m=l*l-1;m<(l+1)*(l+1)-1;++m) {
     size_t index=(size_t(i)*channels+c)*components+m;
     if (Accumulate)
@@ -127,25 +109,24 @@ __global__ void invariants_backward_kernel(int atoms,int channels,int maximum,in
 
 __global__ void direction_update_backward_kernel(int count,int channels,int maximum,
     int components,const int* center,const int* neighbor,const double* mixed,
-    const double* harmonics,const double* logits,int gate_width,const double* cutoff,const double* dtarget,
+    const double* harmonics,const double* logits,const double* cutoff,const double* dtarget,
     double* dmixed,double* dharmonics,double* dlogits,double* dcutoff) {
   size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
   if(k>=size_t(count)*maximum*channels) return;
   int c=k%channels,l=(k/channels)%maximum+1,e=k/(maximum*channels);
   int aw=maximum*channels,offset=(l-1)*channels+c;
-  const bool inject=l>1;
-  size_t ia=size_t(e)*gate_width+offset,ib=ia+gate_width-aw;
-  double a=tanh(logits[ia]),b=inject?tanh(logits[ib]):0.0,da=0,db=0;
+  size_t ia=size_t(e)*2*aw+offset,ib=ia+aw;
+  double a=tanh(logits[ia]),b=tanh(logits[ib]),da=0,db=0;
   for(int m=l*l-1;m<(l+1)*(l+1)-1;++m) {
     size_t node=(size_t(neighbor[e])*channels+c)*components+m;
     size_t edge=size_t(e)*components+m;
     double grad=dtarget[(size_t(center[e])*channels+c)*components+m];
     da+=grad*mixed[node]; db+=grad*harmonics[edge];
     atomicAdd(dmixed+node,cutoff[e]*a*grad);
-    if (inject) atomicAdd(dharmonics+edge,cutoff[e]*b*grad);
+    atomicAdd(dharmonics+edge,cutoff[e]*b*grad);
   }
   dlogits[ia]=cutoff[e]*da*(1.0-a*a);
-  if (inject) dlogits[ib]=cutoff[e]*db*(1.0-b*b);
+  dlogits[ib]=cutoff[e]*db*(1.0-b*b);
   atomicAdd(dcutoff+e,a*da+b*db);
 }
 
@@ -248,7 +229,6 @@ Tensor local_equivariant_backward(const Model& model, const LocalEquivariantCach
 struct EquivariantCache {
   Tensor hidden,direction,harmonics,mixed,new_direction;
   Tensor edge_pre,group_logits,values,direction_logits,scalar_sum;
-  Tensor vector_logits, source;
   Tensor update_pre;
   EdgeGeometry geometry;
 };
@@ -260,7 +240,6 @@ void equivariant_forward(const Model& m,const std::string& p,const Edges& e,
   int channels=m.i("angular_channels"),maximum=m.i("state_l_max");
   int components=maximum*(maximum+2),aw=maximum*channels,activation=m.i("activation");
   double eps=m.r("norm_eps");
-  const double* l1_scale=m.t("desc.orthonormal_scale").data();
   c.hidden=hidden; c.direction=direction; c.harmonics=harmonics;
   c.new_direction=add(direction,Tensor(direction.rows,direction.cols));
   if(e.count) {
@@ -281,30 +260,20 @@ void equivariant_forward(const Model& m,const std::string& p,const Edges& e,
     c.group_logits=linear(edge_hidden,m.t(p+".group_gate.weight"),m.t(p+".group_gate.bias"));
     c.values=linear(normalized,m.t(p+".value_projection.weight"));
     c.scalar_sum=scalar_aggregate(e,c.group_logits,c.geometry.cutoff,c.values);
-    c.vector_logits=linear(edge_hidden,m.t(p+".vector_gate.weight"),m.t(p+".vector_gate.bias"));
-    c.source=linear(normalized,m.t(p+".vector_source.weight"));
-    Tensor vector=vector_aggregate(e,c.vector_logits,c.geometry,c.source,m.t(p+".vector_mix.weight"));
-    cartesian_l1_kernel<false><<<blocks(vector.size()),threads>>>(vector.size(),components,l1_scale,
-        vector.data(),c.new_direction.data()); launch_check();
     Tensor gate_input=concat({edge_hidden,pcenter,pneighbor});
     c.direction_logits=linear(gate_input,m.t(p+".direction_gates.weight"),m.t(p+".direction_gates.bias"));
     direction_update_kernel<<<blocks(size_t(e.count)*aw),threads>>>(e.count,channels,maximum,components,
       e.center.data(),e.neighbor.data(),c.mixed.data(),harmonics.data(),c.direction_logits.data(),
-      c.direction_logits.cols,c.geometry.cutoff.data(),c.new_direction.data()); launch_check();
+      c.geometry.cutoff.data(),c.new_direction.data()); launch_check();
   } else c.scalar_sum=Tensor(e.atoms,hidden.cols);
   Tensor invariants(e.atoms,aw,Init::uninitialized);
   if(invariants.size()) {
     invariants_kernel<<<blocks(invariants.size()),threads>>>(e.atoms,channels,maximum,components,
-      c.new_direction.data(),invariants.data(),l1_scale); launch_check();
+      c.new_direction.data(),invariants.data()); launch_check();
   }
   {
-    Tensor shared_invariants=slice(invariants,0,channels);
-    Tensor update_input=concat({norm(c.scalar_sum,m.t(p+".message_norm.weight"),eps),shared_invariants});
+    Tensor update_input=concat({norm(c.scalar_sum,m.t(p+".message_norm.weight"),eps),invariants});
     c.update_pre=linear(update_input,m.t(p+".update.0.weight"),m.t(p+".update.0.bias"));
-    if (maximum>1) {
-      Tensor higher=slice(invariants,channels,aw-channels);
-      add_inplace(c.update_pre,linear(higher,m.t(p+".higher_order_update.weight")));
-    }
   }
   Tensor update_active=activate(c.update_pre,activation);
   new_hidden=add(hidden,linear(update_active,m.t(p+".update.2.weight"),m.t(p+".update.2.bias")));
@@ -317,17 +286,14 @@ void equivariant_backward(const Model& m,const std::string& p,const Edges& e,
   int channels=m.i("angular_channels"),maximum=m.i("state_l_max");
   int components=maximum*(maximum+2),aw=maximum*channels,activation=m.i("activation");
   int md=m.i("message_dim");
-  const double* l1_scale=m.t("desc.orthonormal_scale").data();
   double eps=m.r("norm_eps");
   Tensor dpre=activate_backward(c.update_pre,linear_backward(dhidden,m.t(p+".update.2.weight")),activation);
   Tensor dinput=linear_backward(dpre,m.t(p+".update.0.weight"));
-  Tensor dinvariants=slice(dinput,dhidden.cols,channels);
-  if (maximum>1)
-    dinvariants=concat({dinvariants,linear_backward(dpre,m.t(p+".higher_order_update.weight"))});
+  Tensor dinvariants=slice(dinput,dhidden.cols,aw);
   Tensor dnew_direction(ddirection.rows,ddirection.cols,Init::uninitialized);
   if(dinvariants.size()) {
     invariants_backward_kernel<true><<<blocks(dinvariants.size()),threads>>>(e.atoms,channels,maximum,components,
-      c.new_direction.data(),dinvariants.data(),ddirection.data(),dnew_direction.data(),l1_scale); launch_check();
+      c.new_direction.data(),dinvariants.data(),ddirection.data(),dnew_direction.data()); launch_check();
   }
   previous_direction=add(dnew_direction,Tensor(dnew_direction.rows,dnew_direction.cols));
   previous_dh=dhidden;
@@ -342,7 +308,7 @@ void equivariant_backward(const Model& m,const std::string& p,const Edges& e,
   Tensor dmixed(e.atoms,channels*components);
   direction_update_backward_kernel<<<blocks(size_t(e.count)*aw),threads>>>(e.count,channels,maximum,
     components,e.center.data(),e.neighbor.data(),c.mixed.data(),c.harmonics.data(),c.direction_logits.data(),
-    c.direction_logits.cols,c.geometry.cutoff.data(),dnew_direction.data(),dmixed.data(),dharmonics.data(),
+    c.geometry.cutoff.data(),dnew_direction.data(),dmixed.data(),dharmonics.data(),
     ddirection_logits.data(),dcutoff.data());
   launch_check();
   Tensor dtransport(e.atoms,channels*components,Init::uninitialized);
@@ -353,15 +319,6 @@ void equivariant_backward(const Model& m,const std::string& p,const Edges& e,
   }
   add_inplace(previous_direction,dtransport);
   Tensor dgate_input=linear_backward(ddirection_logits,m.t(p+".direction_gates.weight"));
-  Tensor dunit(e.count,3);
-  Tensor dvector(e.atoms,channels*3,Init::uninitialized);
-  cartesian_l1_kernel<true><<<blocks(dvector.size()),threads>>>(dvector.size(),components,l1_scale,
-      dnew_direction.data(),dvector.data()); launch_check();
-  Tensor dvector_logits(e.count,channels,Init::uninitialized),dsource(e.atoms,channels);
-  vector_aggregate_backward(e,c.vector_logits,c.geometry,c.source,m.t(p+".vector_mix.weight"),
-      dvector,dvector_logits,dcutoff,dsource,dunit);
-  add_inplace(dnormalized,linear_backward(dsource,m.t(p+".vector_source.weight")));
-  add_inplace(dedge_hidden,linear_backward(dvector_logits,m.t(p+".vector_gate.weight")));
   add_inplace(dedge_hidden,slice(dgate_input,0,md));
   Tensor dedge_pre=activate_backward(c.edge_pre,dedge_hidden,activation);
   Tensor dedge_input=linear_backward(dedge_pre,m.t(p+".edge_mlp.0.weight"));
@@ -369,7 +326,8 @@ void equivariant_backward(const Model& m,const std::string& p,const Edges& e,
   probes_backward_kernel<<<blocks(size_t(e.count)*aw),threads>>>(e.count,channels,maximum,components,
     e.center.data(),e.neighbor.data(),c.direction.data(),c.harmonics.data(),dpc.data(),dpn.data(),
     previous_direction.data(),dharmonics.data()); launch_check();
-  edge_geometry_backward(e,c.geometry,dedge_input,dcutoff,dunit,dvectors);
+  // Angular gradients reach edge vectors through the harmonics.
+  edge_geometry_backward(e,c.geometry,dedge_input,dcutoff,Tensor(e.count,3),dvectors);
   previous_dh=add(dhidden,norm_backward(c.hidden,dnormalized,m.t(p+".input_norm.weight"),eps));
 }
 } // namespace mobius_native

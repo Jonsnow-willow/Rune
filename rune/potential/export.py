@@ -122,10 +122,11 @@ def export_model(model, path):
     elif path.name.startswith("model_epoch_"):
         path = path.with_name(path.name.replace("model_", "mobius_", 1) + ".txt")
     ints, reals, tensors = export_data(model)
+    schema = 4 if ints["state_l_max"] > 0 and ints["message_layers"] > 0 else 3
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="\n") as handle:
         handle.write(f"mobius1 {model.n_elements} {' '.join(model.elements)}\n")
-        handle.write("schema 3\n")
+        handle.write(f"schema {schema}\n")
         handle.write(f"ints {len(ints)}\n")
         for name, value in ints.items():
             handle.write(f"{name} {value}\n")

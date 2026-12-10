@@ -8,11 +8,10 @@ RUNE trains, fine-tunes, and deploys machine-learned interatomic potentials.
 It fits Möbius potentials to energies, forces and virials, predicts with ASE,
 and exports a native CUDA evaluator for GPUMD.
 
-Möbius offers four combinations of angular state and message passing.
-**Earth** uses local invariant features. **Mars** adds an atomwise readout of
-angular moments. **Moon** exchanges scalar features with transient vector
-messages. **Titan** combines Mars's local update with Moon's messages and
-transports angular states between atoms.
+Two settings control the Möbius architecture. `state_l_max` sets the highest
+angular order retained at each atom, with zero selecting scalar states.
+`message_layers` sets how many times atoms exchange hidden features, with zero
+selecting a local model.
 [Möbius configuration](docs/configuration.md#möbius-architectures)
 
 ## Setup

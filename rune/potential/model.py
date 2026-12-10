@@ -247,27 +247,6 @@ class Mobius(nn.Module):
                 "evaluates ZBL on the radial neighbor list."
             )
 
-    def extract_submodel(
-        self, *, angular_state: bool = True, messages: bool = True
-    ) -> Mobius:
-        """Return an independent copy with the selected angular state and message layers."""
-        if not self.uses_angular_state or not self.message_layers:
-            raise ValueError(
-                "extract_submodel requires a model with angular state and message layers."
-            )
-        params = dict(self.params)
-        if not angular_state:
-            params["state_l_max"] = 0
-        if not messages:
-            params["message_layers"] = 0
-        # Construction initializes weights that will all be overwritten.
-        with torch.random.fork_rng(devices=[]), torch.device("cpu"):
-            reduced = Mobius(params)
-        reduced.to(next(self.parameters()))
-        source = self.state_dict()
-        reduced.load_state_dict({key: source[key] for key in reduced.state_dict()})
-        return reduced.train(self.training)
-
     def encode(
         self,
         descriptors: torch.Tensor,

@@ -70,32 +70,24 @@ class NativeExportTests(unittest.TestCase):
                             path = export_model(model, Path(directory) / "model")
                             self.assertEqual(path.name, "mobius.txt")
                             schema, elements, ints, reals, tensors = _read_export(path)
-                        self.assertEqual(schema, 3)
+                        self.assertEqual(schema, 4 if order and layers else 3)
                         self.assertEqual(elements, ["Fe", "C"])
                         self.assertEqual(ints["message_layers"], layers)
                         self.assertEqual(ints["state_l_max"], order)
                         self.assertEqual(ints["angular_channels"], channels)
                         self.assertEqual(ints["zbl_enabled"], int(zbl is not None))
                         self.assertEqual(reals["rcut_radial"], model.params["rcut_radial"])
+                        if order and layers:
+                            block = "message_blocks.0."
+                            self.assertEqual(tensors[block + "direction_gates.weight"].shape,
+                                             (2 * order * channels, model.message_dim + 2 * order * channels))
+                            self.assertEqual(tensors[block + "update.0.weight"].shape,
+                                             (model.message_dim, model.hidden_dim + order * channels))
+                            self.assertFalse(any(key.startswith((block + "vector_", block + "higher_order_update"))
+                                                 for key in tensors))
                         for key, value in before.items():
                             torch.testing.assert_close(tensors[key], value.double(), rtol=0, atol=0)
                             torch.testing.assert_close(model.state_dict()[key], value, rtol=0, atol=0)
-
-    def test_restrictions_export_only_their_active_axes(self):
-        full = _model(message_layers=2, state_l_max=4, angular_channels=2)
-        cases = (
-            (False, False, 0, 0),
-            (True, False, 4, 0),
-            (False, True, 0, 2),
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            for angular, messages, order, layers in cases:
-                with self.subTest(angular=angular, messages=messages):
-                    model = full.extract_submodel(angular_state=angular, messages=messages)
-                    path = export_model(model, Path(directory) / "reduced.txt")
-                    schema, _, ints, _, _ = _read_export(path)
-                    self.assertEqual((schema, ints["state_l_max"], ints["message_layers"],
-                                      ints["angular_channels"]), (3, order, layers, 2))
 
     def test_sparse_angular_polynomials_and_derivatives_all_orders(self):
         torch.manual_seed(138)

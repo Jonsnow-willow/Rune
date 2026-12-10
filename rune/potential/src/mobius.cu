@@ -53,7 +53,7 @@ Model read_model(const char* path) {
               model.elements.size(), "duplicate elements");
   expect(in, "schema");
   int schema;
-  require(bool(in >> schema) && schema == 3,
+  require(bool(in >> schema) && (schema == 3 || schema == 4),
           "unsupported native schema");
   expect(in, "ints");
   require(bool(in >> count) && count > 0 && count < 1000, "invalid integer metadata count");
@@ -63,6 +63,10 @@ Model read_model(const char* path) {
     require(model.ints.emplace(key, value).second, "duplicate integer metadata");
   }
   validate_architecture(model);
+  if (model.passes_angular_states())
+    require(schema == 4, "schema 3 uses the previous first-order vector kernel for angular-state messages");
+  else
+    require(schema == 3, "schema 4 requires positive state_l_max and message_layers");
   expect(in, "reals");
   require(bool(in >> count) && count > 0 && count < 1000, "invalid real metadata count");
   for (int n = 0; n < count; ++n) {
@@ -133,16 +137,6 @@ Model read_model(const char* path) {
   shape("desc.basis_offsets",1,components+1);
   shape("desc.invariant_offsets",1,model.i("num_L")+1);
   shape("desc.orthonormal_scale",1,components);
-  if (model.passes_angular_states()) {
-    // The angular-state update converts Cartesian vectors to the normalized real
-    // l=1 basis. The scalar readout converts their squared norms back to Cartesian units.
-    double l1_scale[3];
-    cuda_check(cudaMemcpy(l1_scale,model.t("desc.orthonormal_scale").data(),
-                          sizeof(l1_scale),cudaMemcpyDeviceToHost));
-    const double expected=std::sqrt(3.0/(4.0*std::acos(-1.0)));
-    for (double scale : l1_scale)
-      require(std::abs(scale-expected)<1e-12, "invalid l=1 harmonic scale for angular-state messages");
-  }
   require(model.t("desc.basis_terms").cols==5 && model.t("desc.invariant_terms").cols==7,
           "invalid descriptor polynomial tables");
   for (int b=0; b<model.i("blocks"); ++b) {
@@ -163,16 +157,17 @@ Model read_model(const char* path) {
     affine(p+".edge_mlp.0",md,model.i("message_basis_size")+model.i("pair_dim"));
     affine(p+".group_gate",model.i("message_groups"),md);
     affine(p+".value_projection",h,h,false);
-    affine(p+".update.0",md,h+ec); affine(p+".update.2",h,md);
-    if (ec) {
-      affine(p+".vector_gate",ec,md); affine(p+".vector_source",ec,h,false);
-      affine(p+".vector_mix",ec,ec,false);
-    }
+    const int invariant_width = el > 0 ? ec*el : ec;
+    affine(p+".update.0",md,checked_work_size(size_t(h)+invariant_width));
+    affine(p+".update.2",h,md);
     if (model.passes_angular_states()) {
-      affine(p+".direction_gates",(2*el-1)*ec,md+2*ec*el);
+      const int gate_width = 2*invariant_width;
+      affine(p+".direction_gates",gate_width,checked_work_size(size_t(md)+gate_width));
       for (int order=0; order<el; ++order)
         affine(p+".direction_mix."+std::to_string(order),ec,ec,false);
-      if (el>1) affine(p+".higher_order_update",md,(el-1)*ec,false);
+    } else if (ec) {
+      affine(p+".vector_gate",ec,md); affine(p+".vector_source",ec,h,false);
+      affine(p+".vector_mix",ec,ec,false);
     }
   }
   if (model.i("zbl_enabled")) {
@@ -341,8 +336,9 @@ Mobius::Mobius(const char* model_path, int number_of_atoms) : model_(read_model(
   offsets_.resize(size_t(number_of_atoms)+1, mobius_native::Init::uninitialized);
   invalid_.resize(1, mobius_native::Init::uninitialized);
   rebuild_.resize(1, mobius_native::Init::uninitialized);
-  printf("Möbius native CUDA: %zu elements, %d message layers, state order %d, schema 3 (double precision).\n",
-         model_.elements.size(), model_.i("message_layers"), model_.i("state_l_max"));
+  printf("Möbius native CUDA: %zu elements, %d message layers, state order %d, schema %d (double precision).\n",
+         model_.elements.size(), model_.i("message_layers"), model_.i("state_l_max"),
+         model_.passes_angular_states() ? 4 : 3);
 }
 
 mobius_native::Edges Mobius::make_edges(Box& box, const GPU_Vector<int>& types,
