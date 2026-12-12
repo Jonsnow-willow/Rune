@@ -56,7 +56,8 @@ print("Stress (eV/Å³):", atoms.get_stress(voigt=False))
 
 Use your own structure with `ase.io.read`. Stress requires a cell with positive
 volume. The [inference guide](docs/inference.md) covers molecules and GPU
-prediction.
+prediction. For trajectories, see
+[neighbor reuse and CUDA Graph replay](docs/inference.md#repeated-ase-calculations).
 
 ## Train and fine-tune
 
