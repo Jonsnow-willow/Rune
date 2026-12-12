@@ -72,6 +72,8 @@ _SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "cuda_graph_max_buckets": 6,
         "cuda_graph_sample_size": 1024,
         "triton_messages": False,
+        "triton_descriptors": False,
+        "ddp_graph_overlap": False,
         "gradient_clip_norm": None,
         "descriptor_scaler_max_batches": None,
     },
@@ -282,8 +284,9 @@ def _check_config(config: Mapping[str, Any]) -> None:
     _check_positive_int(runtime, "gradient_accumulation_steps")
     _check_positive_int(runtime, "cuda_graph_max_buckets")
     _check_positive_int(runtime, "cuda_graph_sample_size")
-    if type(runtime["triton_messages"]) is not bool:
-        raise ValueError("runtime.triton_messages must be true or false.")
+    for key in ("triton_messages", "triton_descriptors", "ddp_graph_overlap"):
+        if type(runtime[key]) is not bool:
+            raise ValueError(f"runtime.{key} must be true or false.")
     buckets = runtime["cuda_graph_buckets"]
     if buckets != "auto" and (
         not isinstance(buckets, list)

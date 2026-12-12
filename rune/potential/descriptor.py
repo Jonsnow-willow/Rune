@@ -376,7 +376,7 @@ def chebyshev_basis(r, r_c, k_max):
     return fn
 
 
-def _chebyshev_basis_with_derivative(r, r_c, k_max):
+def _chebyshev_basis_with_derivative(r, r_c, k_max, *, fused=False):
     """Evaluate the GPUMD Chebyshev basis and ``d f_k / d r``."""
     rcinv = 1.0 / r_c
     arg = torch.pi * r * rcinv
@@ -385,6 +385,16 @@ def _chebyshev_basis_with_derivative(r, r_c, k_max):
     r_shift = r * rcinv - 1.0
     x = 2.0 * r_shift * r_shift - 1.0
     dxdr = 4.0 * r_shift * rcinv
+
+    if fused and not r.requires_grad and 1 < k_max <= 32:
+        from ._triton_basis import _Core
+
+        # Fixed geometry only. Keep the descriptor's own cutoff convention.
+        core, slope = _Core.apply(x, k_max)
+        return (
+            core * fc[:, None],
+            slope * (dxdr * fc)[:, None] + core * fcp[:, None],
+        )
 
     basis = torch.empty((*r.shape, k_max), dtype=r.dtype, device=r.device)
     derivative = torch.empty_like(basis)
@@ -423,6 +433,7 @@ class PairState:
     vectors: torch.Tensor
     inverse_distance: torch.Tensor
     basis_derivative: torch.Tensor
+    coefficients: torch.Tensor | None
 
 
 @dataclass
@@ -491,6 +502,21 @@ def validate_second_order_invariants(l_max: int, *, has_q_222: int, has_q_112: i
 
 class AngularDescriptor(nn.Module):
     compact_messages = False
+    fused = False
+
+    def can_fuse(self, tensor):
+        return (
+            self.fused and tensor.is_cuda
+            and tensor.dtype in (torch.float32, torch.float64)
+            and not torch.is_autocast_enabled()
+        )
+
+    def fused_invariants(self, moments):
+        return (
+            self.can_fuse(moments) and self.L_max == 4
+            and self.has_q_222 and self.has_q_1111 and self.has_q_112
+            and moments.shape[-1] == 24 and moments.dtype == self.C3B.dtype
+        )
 
     def __init__(
         self,
@@ -543,6 +569,7 @@ class AngularDescriptor(nn.Module):
         # original precision for each dtype even across model.float().double().
         self._orthonormal_scales = {}
         self._cubic_tables = {}
+        self._cubic_derivatives = {}
         for L, data in Z_COEFF_DATA.items():
             tensor = torch.tensor(data, dtype=torch.float32)
             self.register_buffer(f"Z{L}", tensor)
@@ -692,13 +719,24 @@ class AngularDescriptor(nn.Module):
         distances = torch.linalg.vector_norm(vectors, dim=-1, keepdim=True)
         unit = vectors / distances.clamp_min(1.0e-12)
         size = l_max * (l_max + 2)
-        if self.compact_messages and l_max and unit.numel() and not torch.is_autocast_enabled():
+        if l_max == 4 and self.can_fuse(unit):
+            from ._triton_harmonics import harmonics4
+
+            basis = harmonics4(unit)
+        elif self.compact_messages and l_max and unit.numel() and not torch.is_autocast_enabled():
             basis = self._compact_basis(unit, l_max)
         else:
             basis = self._compute_basis(unit, None)[:, :size]
         return basis * self.orthonormal_scale(vectors, l_max)
 
     def _compute_q(self, s):
+        if self.fused_invariants(s):
+            from ._triton_invariants import low_order_invariants
+
+            low = low_order_invariants(s, self.C3B, self.C4B, self.C5B, self.C4B2)
+            if not (self.has_q_123 or self.has_q_233 or self.has_q_134):
+                return low
+            return torch.cat((low, torch.stack(self._cubic_invariants(s), dim=-1)), dim=-1)
         q_list = []
         for L in range(1, self.L_max + 1):
             start = L * L - 1
@@ -771,6 +809,18 @@ class AngularDescriptor(nn.Module):
             if q_list
             else s.new_zeros((s.shape[0], s.shape[1], 0))
         )
+
+    def cubic_derivative_coefficients(self, name, reference):
+        # A model.float().double() round trip casts non-persistent buffers
+        # too. Use the same source constants as the invariant itself.
+        key = (name, reference.device, reference.dtype)
+        if key not in self._cubic_derivatives:
+            terms = {"q123": Q123_TERMS, "q233": Q233_TERMS, "q134": Q134_TERMS}[name]
+            with torch.inference_mode(False):
+                self._cubic_derivatives[key] = reference.new_tensor(
+                    [coeff for coeff, indices in terms for _ in indices]
+                )
+        return self._cubic_derivatives[key]
 
     def _cubic_invariants(self, s):
         """Gather all active cubic factors at once, preserving the original term order."""
@@ -899,18 +949,20 @@ class Descriptor(nn.Module):
         inverse_distance = torch.reciprocal(torch.clamp(distances, min=1.0e-12))
         return center, neighbor, vectors, distances, inverse_distance
 
-    def compute_state(self, batch, track_geometry=False):
+    def compute_state(self, batch, track_geometry=False, *, reuse_pairs=False):
         types = batch["types"]
         positions = batch["positions"]
         if not track_geometry:
             positions = positions.detach()
 
         n_atoms = positions.shape[0]
+        fused = self.angular.can_fuse(positions)
+        c_ang = c_rad = None
         pi_rad, pj_rad, rij_rad, dij_rad, inv_rad = self._pair_geometry(
             positions, batch, "radial", track_geometry
         )
         fk_rad, fkp_rad = _chebyshev_basis_with_derivative(
-            dij_rad, self.radial.r_c, self.radial.k_max
+            dij_rad, self.radial.r_c, self.radial.k_max, fused=fused and not track_geometry
         )
         if pi_rad.numel():
             c_rad = pair_coefficients(self.radial.c_table, types, pi_rad, pj_rad)
@@ -927,14 +979,19 @@ class Descriptor(nn.Module):
             positions, batch, "angular", track_geometry
         )
         fk_ang, fkp_ang = _chebyshev_basis_with_derivative(
-            dij_ang, self.angular.r_c, self.angular.k_max
+            dij_ang, self.angular.r_c, self.angular.k_max, fused=fused and not track_geometry
         )
         num_lm = self.angular.L_max * (self.angular.L_max + 2)
         if pi_ang.numel():
             c_ang = pair_coefficients(self.angular.c_table, types, pi_ang, pj_ang)
             gn_ang = torch.einsum("pnk,pk->pn", c_ang, fk_ang)
             unit = rij_ang * inv_ang.unsqueeze(-1)
-            blm = self.angular._compute_basis(unit, None)[:, :num_lm]
+            if fused and self.angular.L_max == 4:
+                from ._triton_harmonics import harmonics4
+
+                blm = harmonics4(unit)
+            else:
+                blm = self.angular._compute_basis(unit, None)[:, :num_lm]
             pair_moments = gn_ang.unsqueeze(-1) * blm.unsqueeze(1)
             moments = positions.new_zeros((n_atoms, self.angular.n_desc, num_lm))
             moments.scatter_add_(
@@ -967,6 +1024,7 @@ class Descriptor(nn.Module):
                 vectors=rij_rad,
                 inverse_distance=inv_rad,
                 basis_derivative=fkp_rad,
+                coefficients=c_rad if reuse_pairs or fused else None,
             ),
             angular=AngularState(
                 center=pi_ang,
@@ -974,6 +1032,7 @@ class Descriptor(nn.Module):
                 vectors=rij_ang,
                 inverse_distance=inv_ang,
                 basis_derivative=fkp_ang,
+                coefficients=c_ang if reuse_pairs or fused else None,
                 basis=blm,
                 radial_values=gn_ang,
                 moments=moments,

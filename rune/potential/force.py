@@ -10,11 +10,13 @@ import torch
 from .descriptor import pair_coefficients
 
 
-def _type_contraction(basis, center, neighbor, types, coefficients):
-    if center.numel() == 0:
-        return basis.new_zeros((0, coefficients.shape[2]))
-    rows = pair_coefficients(coefficients, types, center, neighbor)
-    return torch.einsum("pnk,pk->pn", rows, basis)
+def _type_contraction(pair, types, coefficients):
+    if pair.center.numel() == 0:
+        return pair.basis_derivative.new_zeros((0, coefficients.shape[2]))
+    rows = pair.coefficients
+    if rows is None:
+        rows = pair_coefficients(coefficients, types, pair.center, pair.neighbor)
+    return torch.einsum("pnk,pk->pn", rows, pair.basis_derivative)
 
 
 def _extra_gradient(moments, coefficients, output, left, right):
@@ -28,6 +30,39 @@ def _extra_gradient(moments, coefficients, output, left, right):
 
 
 def _angular_weight(descriptor, energy_gradient, moments):
+    angular = descriptor.angular
+    n_atoms, n_desc, _ = moments.shape
+    if angular.fused_invariants(moments):
+        from ._triton_invariants import low_order_vjp
+
+        start = descriptor.radial.n_desc
+        offset = start + 7 * n_desc
+        grad = energy_gradient[:, start:offset].reshape(n_atoms, 7, n_desc)
+        weight = low_order_vjp(
+            moments, grad.transpose(1, 2), angular.C3B, angular.C4B,
+            angular.C5B, angular.C4B2,
+        )
+    else:
+        weight, offset = _low_order_weight(descriptor, energy_gradient, moments)
+    for enabled, name in (
+        (angular.has_q_123, "q123"),
+        (angular.has_q_233, "q233"),
+        (angular.has_q_134, "q134"),
+    ):
+        if enabled:
+            gradient = energy_gradient[:, offset : offset + n_desc]
+            offset += n_desc
+            weight = weight + gradient.unsqueeze(-1) * _extra_gradient(
+                moments,
+                angular.cubic_derivative_coefficients(name, moments),
+                getattr(angular, f"{name}_gradient_output"),
+                getattr(angular, f"{name}_gradient_left"),
+                getattr(angular, f"{name}_gradient_right"),
+            )
+    return weight
+
+
+def _low_order_weight(descriptor, energy_gradient, moments):
     angular = descriptor.angular
     n_atoms, n_desc, _ = moments.shape
     weight = torch.zeros_like(moments)
@@ -117,23 +152,7 @@ def _angular_weight(descriptor, energy_gradient, moments):
         weight[:, :, 6] = weight[:, :, 6] + gradient * c[3] * (b * b - cc * cc)
         weight[:, :, 7] = weight[:, :, 7] + gradient * c[4] * b * cc
 
-    for enabled, name in (
-        (angular.has_q_123, "q123"),
-        (angular.has_q_233, "q233"),
-        (angular.has_q_134, "q134"),
-    ):
-        if enabled:
-            gradient = energy_gradient[:, offset : offset + n_desc]
-            offset += n_desc
-            weight = weight + gradient.unsqueeze(-1) * _extra_gradient(
-                moments,
-                getattr(angular, f"{name}_gradient_coefficients"),
-                getattr(angular, f"{name}_gradient_output"),
-                getattr(angular, f"{name}_gradient_left"),
-                getattr(angular, f"{name}_gradient_right"),
-            )
-
-    return weight
+    return weight, offset
 
 
 def _angular_basis_derivative(
@@ -178,13 +197,7 @@ def contract_forces(
     virial = energy_gradient.new_zeros((n_atoms, 9)) if compute_virial else None
 
     radial = state.radial
-    radial_derivative = _type_contraction(
-        radial.basis_derivative,
-        radial.center,
-        radial.neighbor,
-        state.types,
-        descriptor.radial.c_table,
-    )
+    radial_derivative = _type_contraction(radial, state.types, descriptor.radial.c_table)
     if radial.center.numel():
         radial_scalar = (
             energy_gradient[radial.center, : descriptor.radial.n_desc]
@@ -204,9 +217,7 @@ def contract_forces(
             angular_weight = angular_weight + moment_gradient
         pair_weight = angular_weight.index_select(0, angular.center)
         angular_radial_derivative = _type_contraction(
-            angular.basis_derivative,
-            angular.center,
-            angular.neighbor,
+            angular,
             state.types,
             descriptor.angular.c_table,
         )
@@ -220,24 +231,32 @@ def contract_forces(
         ).unsqueeze(-1) * angular.vectors
 
         unit = angular.vectors * angular.inverse_distance.unsqueeze(-1)
-        with torch.no_grad():
-            basis_derivative = _angular_basis_derivative(
-                unit[:, 0],
-                unit[:, 1],
-                unit[:, 2],
-                descriptor.angular.basis_derivative_exponents,
-                descriptor.angular.basis_derivative_coefficients,
-            )
         weighted_radial = (
             pair_weight * angular.radial_values.unsqueeze(-1)
         ).sum(1)
-        direction_part = (
-            weighted_radial.unsqueeze(-1) * basis_derivative
-        ).sum(1) * angular.inverse_distance.unsqueeze(-1)
-        projected = (
-            weighted_radial
-            * (unit.unsqueeze(1) * basis_derivative).sum(-1)
-        ).sum(1) * angular.inverse_distance
+        if descriptor.angular.L_max == 4 and descriptor.angular.can_fuse(unit):
+            from ._triton_harmonics import harmonics4_vjp
+
+            # Contract directly, without materializing the [edges, 24, 3] Jacobian.
+            direction_part = harmonics4_vjp(unit, weighted_radial)
+            direction_part = direction_part * angular.inverse_distance.unsqueeze(-1)
+            projected = (direction_part * unit).sum(-1)
+        else:
+            with torch.no_grad():
+                basis_derivative = _angular_basis_derivative(
+                    unit[:, 0],
+                    unit[:, 1],
+                    unit[:, 2],
+                    descriptor.angular.basis_derivative_exponents,
+                    descriptor.angular.basis_derivative_coefficients,
+                )
+            direction_part = (
+                weighted_radial.unsqueeze(-1) * basis_derivative
+            ).sum(1) * angular.inverse_distance.unsqueeze(-1)
+            projected = (
+                weighted_radial
+                * (unit.unsqueeze(1) * basis_derivative).sum(-1)
+            ).sum(1) * angular.inverse_distance
         angular_gradient = (
             radial_part + direction_part - projected.unsqueeze(-1) * unit
         )

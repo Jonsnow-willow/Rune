@@ -109,6 +109,7 @@ handled by the training workflow. Omitted settings use the listed defaults.
 | `runtime` logging | `progress_log_interval = 0` |
 | `runtime` CUDA Graphs | `cuda_graph_buckets = []` (off) |
 | `runtime` CUDA message fusion | `triton_messages = false` |
+| `runtime` descriptor fusion and distributed graph overlap | `triton_descriptors = false`, `ddp_graph_overlap = false` |
 
 `train_file` may be a list. `train_repeats` supplies one positive integer per
 training source; omission means one copy of each. The test dataset is a single
@@ -208,6 +209,47 @@ The trainer prints whether fusion is active. A compilation error after
 activation is reported to the user. Set the option to false to disable it.
 Fusion adds no learned parameters or checkpoint keys. Exported evaluators
 continue to use their own implementation.
+
+### Descriptor fusion and distributed graph overlap
+
+The two optimizations can be selected independently. For Titan with
+one process per NVIDIA GPU, a starting configuration is
+
+```toml
+[data]
+balance_batches = true
+num_workers = 4
+
+[runtime]
+cuda_graph_buckets = "auto"
+triton_messages = true
+triton_descriptors = true
+ddp_graph_overlap = true
+```
+
+The descriptor option has the same device and precision requirements as
+message fusion. It reuses type-pair coefficients for energies and forces,
+evaluates fixed-geometry Chebyshev bases up to size 32, and specializes
+the standard fourth-order real harmonics and their derivatives. With
+222, 1111 and 112 active together at order four, it also fuses their
+invariants with the four quadratic terms. Other orders and combinations
+keep the corresponding PyTorch operations. The force and virial losses
+support mixed second derivatives. The kernels assume the standard Möbius
+harmonic coefficients. As with message fusion, allow time for compilation.
+
+Distributed graph overlap requires CUDA Graph training, trainable radial
+and angular tables, and one parameter dtype. DDP initializes the replicas.
+The trainer replaces the native per-step reducer with two fixed all-reduces.
+Network gradients start reducing while a second local graph propagates
+the per-edge gradients into the two coefficient tables. Eager fallback
+ranks issue the same two collectives in the same order. Both reductions
+finish before gradient clipping and the optimizer update. The extra graph
+and flat buffers consume memory per bucket. The normal reducer is used
+when the option is off or its prerequisites are missing.
+
+Neighbor construction now processes periodic images in bounded tiles
+on the CPU. This applies to all configurations. Tune the number of loader
+workers per rank against the CPU and storage resources of the training job.
 
 ### Learning-rate schedules
 

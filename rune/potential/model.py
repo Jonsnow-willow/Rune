@@ -247,19 +247,26 @@ class Mobius(nn.Module):
                 "evaluates ZBL on the radial neighbor list."
             )
 
-    def enable_triton_messages(self) -> bool:
-        """Opt into the CUDA kernels without changing model or checkpoint state."""
+    def _supports_triton(self) -> bool:
         from importlib.util import find_spec
 
-        if (
-            not self.message_layers
-            or not self.q_scaler.is_cuda
-            or self.q_scaler.dtype not in (torch.float32, torch.float64)
-            or torch.version.hip is not None
-            or torch.cuda.get_device_capability(self.q_scaler.device)[0] < 8
-            or torch.are_deterministic_algorithms_enabled()
-            or find_spec("triton") is None
-        ):
+        return (
+            self.q_scaler.is_cuda
+            and self.q_scaler.dtype in (torch.float32, torch.float64)
+            and torch.version.hip is None
+            and torch.cuda.get_device_capability(self.q_scaler.device)[0] >= 8
+            and not torch.are_deterministic_algorithms_enabled()
+            and find_spec("triton") is not None
+        )
+
+    def enable_triton_descriptors(self) -> bool:
+        """Enable fixed-geometry radial bases and fourth-order angular kernels."""
+        self.descriptor.angular.fused = self._supports_triton()
+        return self.descriptor.angular.fused
+
+    def enable_triton_messages(self) -> bool:
+        """Opt into the CUDA kernels without changing model or checkpoint state."""
+        if not self.message_layers or not self._supports_triton():
             return False
         active = False
         for block in self.message_blocks:
@@ -327,11 +334,13 @@ class Mobius(nn.Module):
             energies = energies + self.zbl(types, center, neighbor, edge_vectors)
         return energies
 
-    def forward(self, batch: dict) -> dict[str, torch.Tensor]:
+    def forward(self, batch: dict, *, return_pair_rows=False):
         compute_forces = bool(batch.get("compute_forces", True))
         compute_virial = bool(batch.get("compute_virial", True))
         need_derivatives = compute_forces or compute_virial
-        state = self.descriptor.compute_state(batch, track_geometry=False)
+        state = self.descriptor.compute_state(
+            batch, track_geometry=False, reuse_pairs=return_pair_rows
+        )
 
         edge = state.radial
         if need_derivatives:
@@ -417,6 +426,10 @@ class Mobius(nn.Module):
                 atomic_virial,
             )
             result["virial"] = virial
+        if return_pair_rows:
+            # All descriptor-table paths (including analytical forces) pass
+            # through these two gathers. The graph reducer can split the VJP here.
+            return result, (state.radial.coefficients, state.angular.coefficients)
         return result
 
     def compute_descriptor_scaler(

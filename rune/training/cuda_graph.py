@@ -87,6 +87,13 @@ class CudaGraphCache:
 
     def _backward(self, inputs, leaves):
         prediction = torch.func.functional_call(self.model, leaves, (inputs,))
+        loss, statistics = self._loss(prediction, inputs)
+        # Only compute local derivatives here. Accumulating into .grad would
+        # fire reducer hooks during warm-up/capture but skip them on replay.
+        gradients = torch.autograd.grad(loss, tuple(leaves.values()))
+        return statistics, gradients
+
+    def _loss(self, prediction, inputs):
         statistics = packed_statistics(prediction, inputs)
         loss = normalized_loss(
             statistics["sums"],
@@ -94,10 +101,7 @@ class CudaGraphCache:
             self.weights,
             self.world_size,
         )
-        # Only compute local derivatives here. Accumulating into .grad would
-        # fire reducer hooks during warm-up/capture but skip them on replay.
-        gradients = torch.autograd.grad(loss, tuple(leaves.values()))
-        return {key: value.detach() for key, value in statistics.items()}, gradients
+        return loss, {key: value.detach() for key, value in statistics.items()}
 
     def _capture(self, batch, global_counts):
         inputs = {
@@ -122,6 +126,10 @@ class CudaGraphCache:
                 name: p.detach().requires_grad_()
                 for name, p in self.named_parameters.items()
             }
+        return self._capture_step(inputs, leaves, stream, current)
+
+    def _capture_step(self, inputs, leaves, stream, current):
+        with torch.cuda.stream(stream):
             for _ in range(2):
                 self._backward(inputs, leaves)
         current.wait_stream(stream)
@@ -130,7 +138,7 @@ class CudaGraphCache:
             statistics, gradients = self._backward(inputs, leaves)
         return _CapturedStep(graph, inputs, statistics, gradients)
 
-    def replay(self, batch, global_counts=None):
+    def _load_step(self, batch, global_counts):
         # The pin-memory worker may convert tuples to lists.
         key = tuple(batch["graph_bucket"])
         if key not in self.steps:
@@ -138,11 +146,17 @@ class CudaGraphCache:
                 step = self.steps[key] = self._capture(batch, global_counts)
         else:
             step = self.steps[key]
+            if ("global_counts" in step.inputs) != (global_counts is not None):
+                raise ValueError("Cannot mix local and global loss counts in one graph bucket.")
             for name, dest in step.inputs.items():
                 if isinstance(dest, torch.Tensor):
                     src = global_counts if name == "global_counts" else batch[name]
                     dest.copy_(src, non_blocking=True)
 
+        return step
+
+    def replay(self, batch, global_counts=None):
+        step = self._load_step(batch, global_counts)
         step.graph.replay()
         return step
 

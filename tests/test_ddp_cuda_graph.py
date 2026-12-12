@@ -70,7 +70,7 @@ def _write_data(path):
     path.write_text("".join(frames))
 
 
-def _train(path, launcher, epoch, graph_log):
+def _train(path, launcher, epoch, graph_log, *, overlap=False):
     path.mkdir(exist_ok=True)
     config = """[model]
 plugin = "rune.potential"
@@ -98,6 +98,8 @@ gradient_clip_norm = 1.0
 """
     if graph_log:
         config += "cuda_graph_buckets = [[5, 8, 8], [7, 14, 14]]\n"
+    if overlap:
+        config += "ddp_graph_overlap = true\n"
     (path / "rune.toml").write_text(config.format(batch_size=epoch + 1))
     args = ["train", str(path)]
     if epoch == 2:
@@ -118,6 +120,8 @@ gradient_clip_norm = 1.0
     if result.returncode:
         raise AssertionError(f"{path.name} epoch {epoch} failed\n{log}")
     if graph_log:
+        if overlap and "DDP graph overlap enabled." not in log:
+            raise AssertionError(log)
         expected = f"CUDA Graphs: {graph_log} (ranks combined)"
         assert log.count(expected) == 1, log
         print(expected, flush=True)
@@ -160,8 +164,11 @@ def check_ddp_graphs(launcher=_torchrun):
             (2, "4/8 replays, 4 eager, 2 cached"),
         ):
             eager = _train(root / "eager", launcher, epoch, None)
-            graph = _train(root / "graph", launcher, epoch, graph_log)
-            torch.testing.assert_close(graph, eager, rtol=2e-4, atol=1e-5)
+            for mode in ("graph", "overlap"):
+                graph = _train(
+                    root / mode, launcher, epoch, graph_log, overlap=mode == "overlap"
+                )
+                torch.testing.assert_close(graph, eager, rtol=2e-4, atol=1e-5)
 
 
 class DistributedGraphTests(unittest.TestCase):

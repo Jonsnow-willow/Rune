@@ -14,6 +14,7 @@ from ..runtime.checkpoint import Checkpoint, create_output_dirs
 from ..runtime.logging import MetricsLogger
 from ..runtime.random import seed_all
 from .cuda_graph import CudaGraphCache, DistributedGraphModule, training_buckets
+from .graph_overlap import OverlapGraphCache
 from .utilis import independent_virial_components, normalized_loss
 
 
@@ -79,15 +80,16 @@ class GradientTrainer:
         self.context.barrier()
 
         model.to(self.device)
-        if runtime.get("triton_messages", False):
-            enable = getattr(model, "enable_triton_messages", None)
-            active = callable(enable) and enable()
-            if self.context.is_main_process:
-                print(
-                    "Triton messages enabled."
-                    if active
-                    else "Triton messages unavailable for this device or model. Using PyTorch."
-                )
+        for target in ("messages", "descriptors"):
+            if runtime.get(f"triton_{target}", False):
+                enable = getattr(model, f"enable_triton_{target}", None)
+                active = callable(enable) and enable()
+                if self.context.is_main_process:
+                    print(
+                        f"Triton {target} enabled."
+                        if active
+                        else f"Triton {target} unavailable for this device or model. Using PyTorch."
+                    )
         # Checkpoint and evaluate the underlying model, without training-only
         # wrappers or extra state_dict prefixes.
         self.model = model
@@ -95,13 +97,26 @@ class GradientTrainer:
         self.graphs = None
         training_module = model
         if buckets:
-            self.graphs = CudaGraphCache(
+            cache_type = CudaGraphCache
+            if runtime.get("ddp_graph_overlap", False) and self.context.is_distributed:
+                trainable = {k: p for k, p in model.named_parameters() if p.requires_grad}
+                if (
+                    set(OverlapGraphCache.table_names) < trainable.keys()
+                    and len({p.dtype for p in trainable.values()}) == 1
+                ):
+                    cache_type = OverlapGraphCache
+                    # Möbius constants do not change between steps. The scaler
+                    # is initialized by global extrema or loaded on every rank.
+                    ddp_options = dict(ddp_options, broadcast_buffers=False)
+                    if self.context.is_main_process:
+                        print("DDP graph overlap enabled.")
+            self.graphs = cache_type(
                 model,
                 [config["loss"][name] for name in LOSS_TERMS],
                 self.device,
                 self.context.world_size,
             )
-            if self.context.is_distributed:
+            if self.context.is_distributed and cache_type is CudaGraphCache:
                 training_module = DistributedGraphModule(self.graphs)
         self.train_model = self.context.wrap_model(
             training_module, ddp_options=ddp_options
@@ -317,6 +332,7 @@ class GradientTrainer:
         total_steps = len(self.train_loader)
         iterator = iter(self.train_loader)
         replays = 0
+        overlap = isinstance(self.graphs, OverlapGraphCache)
 
         for window_start in range(0, total_steps, accumulation_steps):
             window_size = min(accumulation_steps, total_steps - window_start)
@@ -336,7 +352,11 @@ class GradientTrainer:
                 compute_start = time.perf_counter()
                 should_step = window_index == window_size - 1
                 if packed:
-                    if self.context.is_distributed:
+                    if overlap:
+                        loss_statistics = self.graphs.run_distributed(
+                            batch, normalization_counts
+                        )
+                    elif self.context.is_distributed:
                         parameters, gradients, loss_statistics = self.train_model(
                             batch, normalization_counts
                         )
@@ -349,7 +369,7 @@ class GradientTrainer:
                     sync_context = nullcontext()
                     if (
                         self.context.is_distributed
-                        and not should_step
+                        and (overlap or not should_step)
                         and hasattr(self.train_model, "no_sync")
                     ):
                         sync_context = self.train_model.no_sync()
@@ -361,6 +381,8 @@ class GradientTrainer:
                             normalization_counts=normalization_counts,
                         )
                         loss.backward()
+                    if overlap:
+                        self.graphs.reduce_eager()
                 if should_step:
                     self._clip_gradients()
                     self.optimizer.step()
@@ -521,7 +543,13 @@ class GradientTrainer:
             batch_counts = _batch_loss_counts(batch)
             for index, count in enumerate(batch_counts):
                 local_counts[index] += count
-        counts = torch.tensor(local_counts, device=self.device, dtype=torch.float32)
+        if isinstance(self.graphs, OverlapGraphCache):
+            # Avoid a blocking host-to-device copy at each step. The count
+            # reduction and the next graph consume this on the same stream.
+            counts = torch.tensor(local_counts, dtype=torch.float32, pin_memory=True)
+            counts = counts.to(self.device, non_blocking=True)
+        else:
+            counts = torch.tensor(local_counts, device=self.device, dtype=torch.float32)
         self.context.all_reduce_sum(counts)
         if not any(local_counts) and not torch.any(counts > 0).item():
             raise ValueError(
