@@ -1,21 +1,85 @@
 import json
 import random
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
+import torch.distributed as dist
 
 from rune.cli.run import load_config
 from rune.datasets.balanced import BalancedDistributedSampler
 from rune.datasets.data import _build_sampler, build_dataloaders
-from rune.datasets.graph_plan import automatic_buckets, _shapes
+from rune.datasets.graph_plan import _calibrate, automatic_buckets, _shapes
 from rune.runtime.distributed import DistributedContext
 from rune.training.cuda_graph import training_buckets
 
 
+def _check_parallel_plan(rank, path):
+    ctx = DistributedContext(rank, rank, 2, "gloo", torch.device("cpu"))
+    dist.init_process_group(
+        "gloo",
+        init_method=(path / "store").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        config = load_config(path)
+        params = dict(
+            rcut_radial=3,
+            rcut_angular=2,
+            max_neighbors_radial=20,
+            max_neighbors_angular=20,
+        )
+        dataset = MagicMock()
+        dataset.__len__.return_value = 15
+        dataset.__getitem__.side_effect = lambda i: dict(
+            n_atoms=i + 2,
+            radial_neighbors=torch.ones(i + 2, 8),
+            angular_neighbors=torch.ones(i + 2, 5),
+        )
+        args = config, params, dataset, path / "rune.toml"
+        if rank == 0:
+            expected = _calibrate(path / "serial", *args, 2)
+            dataset.reset_mock()
+        plan = automatic_buckets(path, *args, ctx)
+        if rank == 0:
+            assert plan == expected
+        indices = random.Random(42).sample(range(15), 9)
+        assert [c.args[0] for c in dataset.__getitem__.call_args_list] == sorted(
+            indices[rank::2]
+        )
+        dataset.reset_mock()
+        config["runtime"]["resume"] = "last.pt"
+        assert automatic_buckets(path, *args, ctx) == plan
+        dataset.__getitem__.assert_not_called()
+        config["runtime"]["resume"] = None
+        if rank == 1:
+            dataset.__getitem__.side_effect = OSError("invalid frame")
+        with unittest.TestCase().assertRaisesRegex(
+            RuntimeError, "rank 1: OSError: invalid frame"
+        ):
+            automatic_buckets(path, *args, ctx)
+    finally:
+        dist.destroy_process_group()
+
+
 class GraphPlanTests(unittest.TestCase):
+    @unittest.skipUnless(
+        dist.is_available() and dist.is_gloo_available(), "requires Gloo"
+    )
+    def test_distributed_reads_cache_and_error(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder)
+            (path / "rune.toml").write_text(
+                '[model]\nplugin="rune.potential"\n[data]\nbalance_batches=true\n'
+                "batch_size=2\n[runtime]\ncuda_graph_sample_size=9\n"
+            )
+            torch.multiprocessing.spawn(_check_parallel_plan, (path,), nprocs=2)
+
     def test_cli_and_distributed_sampler(self):
         with TemporaryDirectory() as folder:
             file = Path(folder) / "rune.toml"
@@ -53,7 +117,8 @@ class GraphPlanTests(unittest.TestCase):
                 "cuda_graph_max_buckets=2\ncuda_graph_sample_size=3\n"
             )
             (path / "train.xyz").write_text(
-                '2\nLattice="5 0 0 0 5 0 0 0 5" energy=1 Properties=species:S:1:pos:R:3\nH 0 0 0\nH 0.5 0 0\n' * 3
+                '2\nLattice="5 0 0 0 5 0 0 0 5" energy=1 Properties=species:S:1:pos:R:3\nH 0 0 0\nH 0.5 0 0\n'
+                * 3
             )
             params = dict(
                 elements=["H"],

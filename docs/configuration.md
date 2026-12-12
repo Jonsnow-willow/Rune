@@ -130,8 +130,9 @@ cuda_graph_max_buckets = 6
 ```
 
 Rank zero uses a private seeded RNG to sample up to `cuda_graph_sample_size`
-training frames and count actual directed edges at the model cutoffs.
-It simulates local batches including any distributed balancing, splits them
+training frames. Ranks divide the reads and count directed edges at the
+model cutoffs in parallel. Rank zero simulates local batches including
+any distributed balancing, splits them
 to reduce padding across all three dimensions and broadcasts up to
 `cuda_graph_max_buckets` capacities. With shuffling off it samples contiguous
 global batches when the sample budget covers a full batch. Both limits must

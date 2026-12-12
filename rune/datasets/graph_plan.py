@@ -1,4 +1,4 @@
-"""Calibrate graph capacities on rank zero before starting DataLoader workers."""
+"""Calibrate graph capacities before starting DataLoader workers."""
 
 from __future__ import annotations
 
@@ -25,7 +25,42 @@ def _close_readers(dataset):
         dataset.close()
 
 
-def _shapes(dataset, settings):
+def _read_counts(dataset, indices):
+    counts = np.empty((len(indices), 3), dtype=np.int64)
+    try:
+        for pos in sorted(range(len(indices)), key=indices.__getitem__):
+            item = dataset[indices[pos]]
+            counts[pos] = (
+                item["n_atoms"],
+                int((item["radial_neighbors"] != -1).sum()),
+                int((item["angular_neighbors"] != -1).sum()),
+            )
+    finally:
+        _close_readers(dataset)
+    return counts
+
+
+def _gather_counts(dataset, indices, context):
+    """Every rank participates once, including empty shards and failed reads."""
+    world = context.world_size
+    try:
+        local = _read_counts(dataset, indices[context.rank :: world])
+    except Exception as exc:
+        local = f"rank {context.rank}: {type(exc).__name__}: {exc}"
+    # The payload is just three integers per sampled frame. all_gather_object
+    # also works with NCCL builds that do not implement gather.
+    shards = [None] * world
+    dist.all_gather_object(shards, local)
+    if context.is_main_process:
+        counts = np.empty((len(indices), 3), dtype=np.int64)
+        for rank, shard in enumerate(shards):
+            if isinstance(shard, str):
+                raise RuntimeError(shard)
+            counts[rank::world] = shard
+        return counts
+
+
+def _shapes(dataset, settings, read_counts=_read_counts):
     """Sample a bounded number of frames, then rebatch their counts in memory."""
     size = len(dataset)
     world = settings["world_size"]
@@ -39,18 +74,7 @@ def _shapes(dataset, settings):
     else:
         indices = rng.sample(range(size), count)
 
-    counts = np.empty((len(indices), 3), dtype=np.int64)
-    try:
-        for pos in sorted(range(len(indices)), key=indices.__getitem__):
-            item = dataset[indices[pos]]
-            counts[pos] = (
-                item["n_atoms"],
-                int((item["radial_neighbors"] != -1).sum()),
-                int((item["angular_neighbors"] != -1).sum()),
-            )
-    finally:
-        _close_readers(dataset)
-
+    counts = read_counts(dataset, indices)
     rows = []
     pool = range(len(counts))
     # Simulate at least 1024 local batches when shuffling. Sampling with
@@ -71,7 +95,9 @@ def _shapes(dataset, settings):
     return np.asarray(rows), len(counts)
 
 
-def _calibrate(path, config, params, dataset, files, world_size):
+def _calibrate(
+    path, config, params, dataset, files, world_size, *, read_counts=_read_counts
+):
     data, runtime = config["data"], config["runtime"]
     if not isinstance(files, list):
         files = [files]
@@ -129,7 +155,7 @@ def _calibrate(path, config, params, dataset, files, world_size):
                 return tuple(map(tuple, plan))
 
     start = perf_counter()
-    shapes, sampled = _shapes(dataset, settings)
+    shapes, sampled = _shapes(dataset, settings, read_counts)
     plan = plan_buckets(shapes, max_buckets=settings["max_buckets"])
     record = dict(
         settings=settings,
@@ -151,16 +177,37 @@ def _calibrate(path, config, params, dataset, files, world_size):
 def automatic_buckets(path, config, params, dataset, files, context):
     if context is None or not context.is_distributed:
         return _calibrate(path, config, params, dataset, files, 1)
-    message = [None]
+
+    def broadcast(value=None):
+        message = [value]
+        dist.broadcast_object_list(message, src=0, device=context.device)
+        return message[0]
+
+    def parallel_read(dataset, indices):
+        broadcast({"indices": indices})
+        return _gather_counts(dataset, indices, context)
+
+    # A cache hit or a setup error needs only the final broadcast. On a miss
+    # the master first sends the original sample order, then collects counts.
     if context.is_main_process:
         try:
-            message[0] = _calibrate(
-                path, config, params, dataset, files, context.world_size
+            result = _calibrate(
+                path,
+                config,
+                params,
+                dataset,
+                files,
+                context.world_size,
+                read_counts=parallel_read,
             )
         except Exception as exc:
-            # Release peers from the same collective on calibration failure.
-            message[0] = f"{type(exc).__name__}: {exc}"
-    dist.broadcast_object_list(message, src=0, device=context.device)
-    if isinstance(message[0], str):
-        raise RuntimeError(f"CUDA Graph calibration failed: {message[0]}")
-    return message[0]
+            result = f"{type(exc).__name__}: {exc}"
+        broadcast(result)
+    else:
+        result = broadcast()
+        if isinstance(result, dict):
+            _gather_counts(dataset, result["indices"], context)
+            result = broadcast()
+    if isinstance(result, str):
+        raise RuntimeError(f"CUDA Graph calibration failed: {result}")
+    return result
