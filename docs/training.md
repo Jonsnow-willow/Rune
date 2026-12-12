@@ -123,6 +123,14 @@ update can be smaller; the distributed sampler can pad the shuffled dataset
 prefix so each rank receives the same number of frames. Schedulers advance at
 epoch boundaries.
 
+To use [CUDA Graph buckets](configuration.md#cuda-graphs-on-one-or-more-gpus)
+with DDP, set `runtime.cuda_graph_buckets` in the same configuration on
+every rank, use one process per GPU and keep `gradient_accumulation_steps = 1`.
+The same launch commands work for eager and graph training. The first time
+a rank encounters a bucket it captures local computation only. PyTorch DDP
+averages gradients before clipping and the optimizer step, including when
+other ranks run an eager batch. The distributed sampler order is unchanged.
+
 ## Continue a run
 
 ```bash

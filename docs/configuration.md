@@ -113,9 +113,9 @@ handled by the training workflow. Omitted settings use the listed defaults.
 training source; omission means one copy of each. The test dataset is a single
 file and is not repeated. See [mixed data](training.md#mixed-training-data).
 
-### Single-GPU CUDA Graphs
+### CUDA Graphs on one or more GPUs
 
-For Möbius training on one CUDA device with `gradient_accumulation_steps = 1`,
+For Möbius training with one CUDA device per process and `gradient_accumulation_steps = 1`,
 add bucket capacities to the existing `[runtime]` table. For example, a run
 with eight small periodic structures per batch might use
 
@@ -144,8 +144,15 @@ rebuilt after resume and floating-point reduction order can change.
 Overflow, an empty edge set, a short final batch, no energy labels or missing
 labels for a requested derivative select the ordinary training path for that
 batch. Partial energy and virial masks are supported. CPU, other plugins,
-distributed training and gradient accumulation use ordinary training throughout.
+and gradient accumulation use ordinary training throughout.
 Remove the setting or use an empty list to disable capture.
+
+For [distributed training](training.md#distributed-execution), size buckets
+for **one rank's batch**. Each rank can replay a different shape or run an
+eager step independently. Global loss counts and DDP gradient reduction run
+outside capture. Only real labeled components count towards the global means.
+The main process logs replay, eager and cached graph totals summed over all
+ranks. Each rank captures its own graphs on first use.
 
 ### Learning-rate schedules
 

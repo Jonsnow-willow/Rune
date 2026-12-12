@@ -13,7 +13,7 @@ from ..runtime.distributed import DistributedContext, unwrap_model
 from ..runtime.checkpoint import Checkpoint, create_output_dirs
 from ..runtime.logging import MetricsLogger
 from ..runtime.random import seed_all
-from .cuda_graph import CudaGraphCache, training_buckets
+from .cuda_graph import CudaGraphCache, DistributedGraphModule, training_buckets
 from .utilis import independent_virial_components, normalized_loss
 
 
@@ -79,13 +79,24 @@ class GradientTrainer:
         self.context.barrier()
 
         model.to(self.device)
-        self.model = self.context.wrap_model(model, ddp_options=ddp_options)
+        # Checkpoint and evaluate the underlying model, without training-only
+        # wrappers or extra state_dict prefixes.
+        self.model = model
         buckets = training_buckets(runtime, self.context, plugin_identity)
         self.graphs = None
+        training_module = model
         if buckets:
             self.graphs = CudaGraphCache(
-                self.model, [config["loss"][name] for name in LOSS_TERMS], self.device
+                model,
+                [config["loss"][name] for name in LOSS_TERMS],
+                self.device,
+                self.context.world_size,
             )
+            if self.context.is_distributed:
+                training_module = DistributedGraphModule(self.graphs)
+        self.train_model = self.context.wrap_model(
+            training_module, ddp_options=ddp_options
+        )
         self.train_loader, self.test_loader = build_dataloaders(
             self.path, config, model_params, context=self.context, graph_buckets=buckets
         )
@@ -283,7 +294,7 @@ class GradientTrainer:
             )
 
     def _train_epoch(self) -> EpochMetrics:
-        self.model.train()
+        self.train_model.train()
         start = time.perf_counter()
         loss_sums = torch.zeros(3, device=self.device, dtype=torch.float64)
         loss_counts = torch.zeros(3, device=self.device, dtype=torch.float64)
@@ -305,10 +316,9 @@ class GradientTrainer:
             data_seconds += time.perf_counter() - data_start
 
             count_start = time.perf_counter()
-            # Only single-device, single-batch windows can be captured. Their
-            # counts are reduced from fixed-size label masks inside the graph.
+            # All ranks participate, even if only one needs an eager fallback.
             packed = self.graphs is not None and "graph_bucket" in window_batches[0]
-            if not packed:
+            if self.context.is_distributed or not packed:
                 normalization_counts = self._global_loss_counts(window_batches)
             compute_seconds += time.perf_counter() - count_start
 
@@ -317,7 +327,13 @@ class GradientTrainer:
                 compute_start = time.perf_counter()
                 should_step = window_index == window_size - 1
                 if packed:
-                    loss_statistics = self.graphs.run(batch)
+                    if self.context.is_distributed:
+                        parameters, gradients, loss_statistics = self.train_model(
+                            batch, normalization_counts
+                        )
+                        torch.autograd.backward(parameters, gradients)
+                    else:
+                        loss_statistics = self.graphs.run(batch)
                     replays += 1
                 else:
                     batch = self._prepare_batch(batch)
@@ -325,11 +341,11 @@ class GradientTrainer:
                     if (
                         self.context.is_distributed
                         and not should_step
-                        and hasattr(self.model, "no_sync")
+                        and hasattr(self.train_model, "no_sync")
                     ):
-                        sync_context = self.model.no_sync()
+                        sync_context = self.train_model.no_sync()
                     with sync_context:
-                        prediction = self.model(batch)
+                        prediction = self.train_model(batch)
                         loss, loss_statistics = self._compute_loss(
                             prediction,
                             batch,
@@ -360,10 +376,7 @@ class GradientTrainer:
             wait_start = time.perf_counter()
             torch.cuda.current_stream(self.device).synchronize()
             compute_seconds += time.perf_counter() - wait_start
-            print(
-                f"CUDA Graphs: {replays}/{batches} replays, "
-                f"{batches - replays} eager, {len(self.graphs.steps)} cached"
-            )
+            self._log_graph_usage(replays, batches)
         return self._finalize_metrics(
             loss_sums=loss_sums,
             loss_counts=loss_counts,
@@ -372,6 +385,20 @@ class GradientTrainer:
             data_seconds=data_seconds,
             compute_seconds=compute_seconds,
         )
+
+    def _log_graph_usage(self, replays, batches):
+        cached = len(self.graphs.steps)
+        suffix = ""
+        if self.context.is_distributed:
+            totals = torch.tensor([replays, batches, cached], device=self.device)
+            self.context.all_reduce_sum(totals)
+            replays, batches, cached = totals.tolist()
+            suffix = " (ranks combined)"
+        if self.context.is_main_process:
+            print(
+                f"CUDA Graphs: {replays}/{batches} replays, "
+                f"{batches - replays} eager, {cached} cached{suffix}"
+            )
 
     def _evaluate(self) -> EpochMetrics:
         self.model.eval()
@@ -487,7 +514,7 @@ class GradientTrainer:
                 local_counts[index] += count
         counts = torch.tensor(local_counts, device=self.device, dtype=torch.float32)
         self.context.all_reduce_sum(counts)
-        if not torch.any(counts > 0).item():
+        if not any(local_counts) and not torch.any(counts > 0).item():
             raise ValueError(
                 "No loss terms were available for this accumulation window."
             )
@@ -778,7 +805,10 @@ def _batch_loss_counts(batch) -> tuple[int, int, int]:
     if "energy" in batch and "is_energy" in batch:
         energy_count = int(torch.count_nonzero(batch["is_energy"]).item())
 
-    forces_count = int(batch["forces"].numel()) if "forces" in batch else 0
+    forces_count = 0
+    if "forces" in batch:
+        # A graph bucket includes a disconnected padding structure.
+        forces_count = 3 * batch.get("num_real_atoms", batch["forces"].size(0))
 
     virial_count = 0
     if "virial" in batch and "is_virial" in batch:

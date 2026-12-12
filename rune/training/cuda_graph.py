@@ -1,4 +1,4 @@
-"""Single-GPU Möbius training with one lazily captured graph per shape."""
+"""Rank-local Möbius graphs with distributed communication outside capture."""
 
 from __future__ import annotations
 
@@ -16,13 +16,12 @@ def training_buckets(runtime, context, plugin_identity) -> tuple[Bucket, ...]:
         return ()
     if (
         context.device.type != "cuda"
-        or context.is_distributed
         or runtime["gradient_accumulation_steps"] != 1
         or plugin_identity.get("reference") != "rune.potential"
     ):
         if context.is_main_process:
             print(
-                "CUDA Graphs disabled. Use a single CUDA device, rune.potential "
+                "CUDA Graphs disabled. Use CUDA, rune.potential "
                 "and gradient_accumulation_steps = 1. Using eager training."
             )
         return ()
@@ -62,28 +61,40 @@ class _CapturedStep:
     graph: torch.cuda.CUDAGraph
     inputs: dict
     statistics: dict
-    gradients: tuple[torch.Tensor | None, ...]
+    gradients: tuple[torch.Tensor, ...]
 
 
 class CudaGraphCache:
     """Replay forward and backward only. AdamW and the scheduler stay eager."""
 
-    def __init__(self, model, weights, device):
+    def __init__(self, model, weights, device, world_size=1):
         self.model = model
-        self.parameters = tuple(model.parameters())
+        self.named_parameters = {
+            name: p for name, p in model.named_parameters() if p.requires_grad
+        }
+        self.parameters = tuple(self.named_parameters.values())
         self.device = device
+        self.world_size = world_size
         self.weights = torch.tensor(
             weights, device=device, dtype=self.parameters[0].dtype
         )
         self.steps: dict[Bucket, _CapturedStep] = {}
 
-    def _backward(self, inputs):
-        statistics = packed_statistics(self.model(inputs), inputs)
-        loss = normalized_loss(statistics["sums"], statistics["counts"], self.weights)
-        loss.backward()
-        return {key: value.detach() for key, value in statistics.items()}
+    def _backward(self, inputs, leaves):
+        prediction = torch.func.functional_call(self.model, leaves, (inputs,))
+        statistics = packed_statistics(prediction, inputs)
+        loss = normalized_loss(
+            statistics["sums"],
+            inputs.get("global_counts", statistics["counts"]),
+            self.weights,
+            self.world_size,
+        )
+        # Only compute local derivatives here. Accumulating into .grad would
+        # fire reducer hooks during warm-up/capture but skip them on replay.
+        gradients = torch.autograd.grad(loss, tuple(leaves.values()))
+        return {key: value.detach() for key, value in statistics.items()}, gradients
 
-    def _capture(self, batch):
+    def _capture(self, batch, global_counts):
         inputs = {
             key: value.to(self.device, non_blocking=True)
             for key, value in batch.items()
@@ -92,38 +103,68 @@ class CudaGraphCache:
         inputs["batch_size"] = batch["batch_size"]
         inputs["compute_forces"] = "forces" in inputs
         inputs["compute_virial"] = "virial" in inputs
+        if global_counts is not None:
+            inputs["global_counts"] = global_counts.clone()
 
         stream = torch.cuda.Stream(device=self.device)
         current = torch.cuda.current_stream(self.device)
         stream.wait_stream(current)
         with torch.cuda.stream(stream):
+            # DDP keeps AccumulateGrad nodes on the original stream. Use fresh
+            # leaves on the capture stream, aliasing live parameter storage so
+            # optimizer updates are visible without recopying weights.
+            leaves = {
+                name: p.detach().requires_grad_()
+                for name, p in self.named_parameters.items()
+            }
             for _ in range(2):
-                self.model.zero_grad(set_to_none=True)
-                self._backward(inputs)
+                self._backward(inputs, leaves)
         current.wait_stream(stream)
-        self.model.zero_grad(set_to_none=True)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            statistics = self._backward(inputs)
-        return _CapturedStep(
-            graph, inputs, statistics, tuple(p.grad for p in self.parameters)
-        )
+            statistics, gradients = self._backward(inputs, leaves)
+        return _CapturedStep(graph, inputs, statistics, gradients)
 
-    def run(self, batch):
+    def replay(self, batch, global_counts=None):
         # The pin-memory worker may convert tuples to lists.
         key = tuple(batch["graph_bucket"])
         if key not in self.steps:
             with torch.cuda.device(self.device):
-                step = self.steps[key] = self._capture(batch)
+                step = self.steps[key] = self._capture(batch, global_counts)
         else:
             step = self.steps[key]
             for name, dest in step.inputs.items():
                 if isinstance(dest, torch.Tensor):
-                    dest.copy_(batch[name], non_blocking=True)
+                    src = global_counts if name == "global_counts" else batch[name]
+                    dest.copy_(src, non_blocking=True)
 
-        # Each capture starts with grad=None. Replay overwrites that graph's
-        # private buffers, even after an eager step or a switch to another shape.
         step.graph.replay()
+        return step
+
+    def run(self, batch):
+        # Single-device training can directly reuse graph-owned gradients.
+        step = self.replay(batch)
         for parameter, gradient in zip(self.parameters, step.gradients):
             parameter.grad = gradient
         return step.statistics
+
+
+class DistributedGraphModule(torch.nn.Module):
+    """Give DDP exactly one forward and one backward per local batch.
+
+    Return the parameters as backward targets for a replay. Passing the
+    precomputed derivatives to torch.autograd.backward then runs the usual
+    AccumulateGrad nodes and DDP reducer outside the graph, even when a peer
+    needed an eager forward. Warm-ups only differentiate the inner module.
+    """
+
+    def __init__(self, cache):
+        super().__init__()
+        self.model = cache.model
+        self.cache = cache
+
+    def forward(self, batch, global_counts=None):
+        if global_counts is None:
+            return self.model(batch)
+        step = self.cache.replay(batch, global_counts)
+        return self.cache.parameters, step.gradients, step.statistics

@@ -12,6 +12,7 @@ from rune.cli.run import load_config, main
 from rune.runtime.checkpoint import read_checkpoint
 from rune.runtime.distributed import DistributedContext
 from rune.training.cuda_graph import packed_statistics, training_buckets
+from rune.training.potential import _batch_loss_counts
 
 
 class GraphConfigTests(unittest.TestCase):
@@ -38,9 +39,11 @@ class GraphConfigTests(unittest.TestCase):
         plugin = {"reference": "rune.potential"}
         cuda = DistributedContext(0, 0, 1, "nccl", torch.device("cuda"))
         self.assertEqual(training_buckets(runtime, cuda, plugin), ((5, 20, 10),))
+        ddp = DistributedContext(1, 1, 2, "nccl", torch.device("cuda:1"))
+        self.assertEqual(training_buckets(runtime, ddp, plugin), ((5, 20, 10),))
         with redirect_stdout(StringIO()):
-            for backend, size in (("cuda", 2), ("cpu", 1)):
-                ctx = DistributedContext(0, 0, size, "", torch.device(backend))
+            for size in (1, 2):
+                ctx = DistributedContext(0, 0, size, "gloo", torch.device("cpu"))
                 self.assertFalse(training_buckets(runtime, ctx, plugin))
             self.assertFalse(training_buckets(runtime, cuda, {"reference": "other"}))
             runtime["gradient_accumulation_steps"] = 2
@@ -53,6 +56,7 @@ class GraphConfigTests(unittest.TestCase):
             "is_energy": torch.tensor([False, True]),
             "is_virial": torch.tensor([True, False]),
             "valid_atoms": torch.tensor([True, True, True, False]),
+            "num_real_atoms": 3,
             "energy": torch.zeros(2),
             "forces": torch.zeros(4, 3),
             "virial": torch.zeros(2, 9),
@@ -63,6 +67,7 @@ class GraphConfigTests(unittest.TestCase):
             "virial": torch.arange(27.0).reshape(3, 9).requires_grad_(),
         }
         stats = packed_statistics(prediction, batch)
+        self.assertEqual(_batch_loss_counts(batch), (1, 9, 6))
         torch.testing.assert_close(stats["sums"], torch.tensor([2.0, 9.0, 20.0]))
         torch.testing.assert_close(stats["counts"], torch.tensor([1.0, 9.0, 6.0]))
         stats["sums"].sum().backward()
