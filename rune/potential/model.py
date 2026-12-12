@@ -247,6 +247,32 @@ class Mobius(nn.Module):
                 "evaluates ZBL on the radial neighbor list."
             )
 
+    def enable_triton_messages(self) -> bool:
+        """Opt into the CUDA kernels without changing model or checkpoint state."""
+        from importlib.util import find_spec
+
+        if (
+            not self.message_layers
+            or not self.q_scaler.is_cuda
+            or self.q_scaler.dtype not in (torch.float32, torch.float64)
+            or torch.version.hip is not None
+            or torch.cuda.get_device_capability(self.q_scaler.device)[0] < 8
+            or torch.are_deterministic_algorithms_enabled()
+            or find_spec("triton") is None
+        ):
+            return False
+        active = False
+        for block in self.message_blocks:
+            block.fuse_scalar = block.group_width == 32
+            block.fuse_angular = (
+                isinstance(block, AngularStateMessageBlock)
+                and block.angular_channels == 32
+                and block.l_max <= 4
+            )
+            active |= block.fuse_scalar or block.fuse_angular
+        self.descriptor.angular.compact_messages = active
+        return active
+
     def encode(
         self,
         descriptors: torch.Tensor,

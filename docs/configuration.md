@@ -108,6 +108,7 @@ handled by the training workflow. Omitted settings use the listed defaults.
 | `runtime` initialization | `resume_model_only = false`, `resume_reset_best = false`, `compute_descriptor_scaler_once = true`, optional `descriptor_scaler_max_batches` |
 | `runtime` logging | `progress_log_interval = 0` |
 | `runtime` CUDA Graphs | `cuda_graph_buckets = []` (off) |
+| `runtime` CUDA message fusion | `triton_messages = false` |
 
 `train_file` may be a list. `train_repeats` supplies one positive integer per
 training source; omission means one copy of each. The test dataset is a single
@@ -181,6 +182,32 @@ eager step independently. Global loss counts and DDP gradient reduction run
 outside capture. Only real labeled components count towards the global means.
 The main process logs replay, eager and cached graph totals summed over all
 ranks. Each rank captures its own graphs on first use.
+
+### Triton message fusion
+
+Add `triton_messages = true` to the existing `[runtime]` table to opt in.
+The option works with eager training, automatic or manual CUDA Graph
+buckets and native DDP. The first training steps compile kernels for the
+device. Subsequent steps reuse them. Triton must be available in the
+training environment, with a version compatible with its PyTorch build.
+The base package does not require Triton.
+
+Möbius supports these kernels on NVIDIA compute capability 8.0 or later
+in float32 and float64. Scalar fusion requires 32 hidden channels per
+message group. Angular fusion requires 32 angular channels and orders
+1 through 4. The two checks are independent. With either path active,
+the model also batches angular polynomial evaluations and fuses message
+Chebyshev bases of size up to 32. Other widths keep the corresponding
+PyTorch operation.
+
+The kernels implement the mixed second derivatives used by force and
+virial losses. They use atomic accumulation, so small floating-point
+differences between runs are expected. CPU training, unavailable Triton,
+deterministic mode at setup, and unsupported models retain PyTorch.
+The trainer prints whether fusion is active. A compilation error after
+activation is reported to the user. Set the option to false to disable it.
+Fusion adds no learned parameters or checkpoint keys. Exported evaluators
+continue to use their own implementation.
 
 ### Learning-rate schedules
 

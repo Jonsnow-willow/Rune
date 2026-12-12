@@ -44,6 +44,8 @@ class _ScalarMessageBlock(nn.Module):
         self.hidden_dim = int(hidden_dim)
         self.message_groups = int(message_groups)
         self.group_width = self.hidden_dim // self.message_groups
+        self.fuse_scalar = False
+        self.fuse_angular = False
         self.angular_channels = int(angular_channels)
         self.basis_size = int(basis_size)
         self.cutoff = float(cutoff)
@@ -75,15 +77,25 @@ class _ScalarMessageBlock(nn.Module):
         neighbor: torch.Tensor,
         distances: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        radial_basis = chebyshev_basis(distances, self.cutoff, self.basis_size)
+        if (
+            (self.fuse_angular or self.fuse_scalar)
+            and self.basis_size <= 32
+            and self._can_fuse(distances)
+        ):
+            from ._triton_basis import message_basis
+
+            radial_basis = message_basis(distances, self.cutoff, self.basis_size)
+            cutoff = radial_basis[:, 0]
+        else:
+            radial_basis = chebyshev_basis(distances, self.cutoff, self.basis_size)
+            cutoff = torch.where(
+                distances < self.cutoff,
+                0.5 * torch.cos(torch.pi * distances / self.cutoff) + 0.5,
+                torch.zeros_like(distances),
+            )
         pair_index = types[center] * self.n_elements + types[neighbor]
         pair_features = self.pair_embedding(pair_index)
         edge_hidden = self.edge_mlp(torch.cat((radial_basis, pair_features), dim=-1))
-        cutoff = torch.where(
-            distances < self.cutoff,
-            0.5 * torch.cos(torch.pi * distances / self.cutoff) + 0.5,
-            torch.zeros_like(distances),
-        )
         return edge_hidden, cutoff
 
     def _scalar_message(
@@ -95,11 +107,25 @@ class _ScalarMessageBlock(nn.Module):
         cutoff: torch.Tensor,
     ) -> torch.Tensor:
         gates = torch.sigmoid(self.group_gate(edge_hidden)) * cutoff.unsqueeze(-1)
-        values = self.value_projection(normalized).index_select(0, neighbor)
+        values = self.value_projection(normalized)
+        if self.fuse_scalar and self._can_fuse(values) and gates.dtype == values.dtype:
+            from ._triton_scalar import scalar_message
+
+            return scalar_message(values, gates, center, neighbor)
+        values = values.index_select(0, neighbor)
         grouped_values = values.reshape(-1, self.message_groups, self.group_width)
         edge_values = (grouped_values * gates.unsqueeze(-1)).reshape(-1, self.hidden_dim)
         scalar_message = normalized.new_zeros(normalized.shape)
         return scalar_message.index_add_(0, center, edge_values)
+
+    @staticmethod
+    def _can_fuse(x):
+        return (
+            x.is_cuda
+            and x.dtype in (torch.float32, torch.float64)
+            and not torch.is_autocast_enabled()
+            and not torch.are_deterministic_algorithms_enabled()
+        )
 
     def _empty_scalar_message(self, hidden: torch.Tensor) -> torch.Tensor:
         # Keep the full block in the training graph on ranks with no edges.
@@ -203,15 +229,30 @@ class AngularStateMessageBlock(_ScalarMessageBlock):
             )
             # Pack each order once per atom before gathering entire rows per edge.
             states = [state.contiguous() for state in states]
-            bases = [basis.unsqueeze(1) for basis in harmonics.split(widths, dim=-1)]
+            bases = harmonics.split(widths, dim=-1)
+            fused = (
+                self.fuse_angular
+                and self._can_fuse(direction)
+                and harmonics.dtype == direction.dtype == cutoff.dtype
+            )
+            if fused:
+                from ._triton_probes import probes
+                from ._triton_transport import transport as aggregate
+
             center_probes, neighbor_probes = [], []
             for order, (state, basis) in enumerate(zip(states, bases), start=1):
-                center_probes.append((state.index_select(0, center) * basis).sum(dim=-1))
-                neighbor_probes.append(
-                    ((-1) ** order) * (state.index_select(0, neighbor) * basis).sum(dim=-1)
-                )
+                if fused:
+                    pc, pn = probes(state, basis, center, neighbor)
+                else:
+                    pc = (state.index_select(0, center) * basis.unsqueeze(1)).sum(-1)
+                    pn = (state.index_select(0, neighbor) * basis.unsqueeze(1)).sum(-1)
+                center_probes.append(pc)
+                neighbor_probes.append(((-1) ** order) * pn)
             gate_input = torch.cat([edge_hidden, *center_probes, *neighbor_probes], dim=-1)
             gates = self.direction_gates(gate_input).tanh()
+            if fused:
+                # Apply the shared cutoff before expanding the component axis.
+                gates = gates * cutoff.unsqueeze(-1)
             parts = gates.split(self.angular_channels, dim=-1)
             transport, injection = parts[: self.l_max], parts[self.l_max :]
 
@@ -219,9 +260,15 @@ class AngularStateMessageBlock(_ScalarMessageBlock):
             cutoff = cutoff.view(-1, 1, 1)
             for index, (state, basis, mix) in enumerate(zip(states, bases, self.direction_mix)):
                 mixed = mix(state.transpose(1, 2)).transpose(1, 2).contiguous()
+                if fused:
+                    delta = aggregate(
+                        mixed, basis, transport[index], injection[index], center, neighbor
+                    )
+                    updated.append(state + delta)
+                    continue
                 message = cutoff * (
                     transport[index].unsqueeze(-1) * mixed.index_select(0, neighbor)
-                    + injection[index].unsqueeze(-1) * basis
+                    + injection[index].unsqueeze(-1) * basis.unsqueeze(1)
                 )
                 updated.append(state.index_add(0, center, message))
         else:

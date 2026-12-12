@@ -490,6 +490,8 @@ def validate_second_order_invariants(l_max: int, *, has_q_222: int, has_q_112: i
 
 
 class AngularDescriptor(nn.Module):
+    compact_messages = False
+
     def __init__(
         self,
         n_types,
@@ -540,6 +542,7 @@ class AngularDescriptor(nn.Module):
         # Warm-up populates this cache before CUDA graph capture. Keep the
         # original precision for each dtype even across model.float().double().
         self._orthonormal_scales = {}
+        self._cubic_tables = {}
         for L, data in Z_COEFF_DATA.items():
             tensor = torch.tensor(data, dtype=torch.float32)
             self.register_buffer(f"Z{L}", tensor)
@@ -664,11 +667,35 @@ class AngularDescriptor(nn.Module):
         size = l_max * (l_max + 2)
         return moments[..., :size] * self.orthonormal_scale(moments, l_max)
 
+    def _compact_basis(self, unit, l_max):
+        """Construct only the needed components, keeping the same polynomial order."""
+        x, y, z = unit.unbind(dim=1)
+        powers = [torch.ones_like(z), z]
+        real, imag = x, y
+        phases = [real, imag]
+        for _ in range(2, l_max + 1):
+            powers.append(powers[-1] * z)
+            real, imag = real * x - imag * y, real * y + imag * x
+            phases.extend((real, imag))
+        powers = torch.stack(powers, dim=1)
+        phases = torch.stack(phases, dim=1).view(-1, l_max, 2)
+        parts = []
+        for order in range(1, l_max + 1):
+            coeff = getattr(self, f"Z{order}")
+            # Small reductions stay in the input precision even when TF32 is on.
+            polar = (powers[:, None, : order + 1] * coeff).sum(-1)
+            parts.append(polar[:, :1])
+            parts.append((polar[:, 1:, None] * phases[:, :order]).flatten(1))
+        return torch.cat(parts, dim=1)
+
     def normalized_basis(self, vectors, l_max):
         distances = torch.linalg.vector_norm(vectors, dim=-1, keepdim=True)
         unit = vectors / distances.clamp_min(1.0e-12)
         size = l_max * (l_max + 2)
-        basis = self._compute_basis(unit, None)[:, :size]
+        if self.compact_messages and l_max and unit.numel() and not torch.is_autocast_enabled():
+            basis = self._compact_basis(unit, l_max)
+        else:
+            basis = self._compute_basis(unit, None)[:, :size]
         return basis * self.orthonormal_scale(vectors, l_max)
 
     def _compute_q(self, s):
@@ -729,18 +756,44 @@ class AngularDescriptor(nn.Module):
             )
             q_list.append(q112)
 
-        if self.has_q_123:
-            q_list.append(self._evaluate_invariant(s, Q123_TERMS))
-        if self.has_q_233:
-            q_list.append(self._evaluate_invariant(s, Q233_TERMS))
-        if self.has_q_134:
-            q_list.append(self._evaluate_invariant(s, Q134_TERMS))
+        if self.compact_messages and (self.has_q_123 or self.has_q_233 or self.has_q_134):
+            q_list.extend(self._cubic_invariants(s))
+        else:
+            if self.has_q_123:
+                q_list.append(self._evaluate_invariant(s, Q123_TERMS))
+            if self.has_q_233:
+                q_list.append(self._evaluate_invariant(s, Q233_TERMS))
+            if self.has_q_134:
+                q_list.append(self._evaluate_invariant(s, Q134_TERMS))
 
         return (
             torch.stack(q_list, dim=-1)
             if q_list
             else s.new_zeros((s.shape[0], s.shape[1], 0))
         )
+
+    def _cubic_invariants(self, s):
+        """Gather all active cubic factors at once, preserving the original term order."""
+        key = (s.device, s.dtype)
+        if key not in self._cubic_tables:
+            with torch.inference_mode(False):
+                # The three derivative output indices of a term are its factors.
+                groups = [
+                    (self.q123_gradient_output, Q123_TERMS, self.has_q_123),
+                    (self.q233_gradient_output, Q233_TERMS, self.has_q_233),
+                    (self.q134_gradient_output, Q134_TERMS, self.has_q_134),
+                ]
+                indices = torch.cat([idx for idx, _, active in groups if active])
+                indices = indices.view(-1, 3).T.contiguous().flatten()
+                # Rebuild from the original doubles after a float() -> double() cast.
+                terms = [group for _, group, active in groups if active]
+                coeff = s.new_tensor([c for group in terms for c, _ in group])
+                lengths = tuple(map(len, terms))
+                self._cubic_tables[key] = indices, coeff, lengths
+        indices, coeff, lengths = self._cubic_tables[key]
+        a, b, c = s.index_select(-1, indices).chunk(3, dim=-1)
+        products = a * b * c * coeff
+        return [part.sum(-1) for part in products.split(lengths, dim=-1)]
 
     @staticmethod
     def _evaluate_invariant(s, terms):

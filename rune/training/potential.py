@@ -79,6 +79,15 @@ class GradientTrainer:
         self.context.barrier()
 
         model.to(self.device)
+        if runtime.get("triton_messages", False):
+            enable = getattr(model, "enable_triton_messages", None)
+            active = callable(enable) and enable()
+            if self.context.is_main_process:
+                print(
+                    "Triton messages enabled."
+                    if active
+                    else "Triton messages unavailable for this device or model. Using PyTorch."
+                )
         # Checkpoint and evaluate the underlying model, without training-only
         # wrappers or extra state_dict prefixes.
         self.model = model
