@@ -9,8 +9,10 @@ from torch.utils.data.distributed import DistributedSampler
 from ase.io import read
 
 from ..runtime.distributed import DistributedContext
+from .balanced import BalancedDistributedSampler
 from .buckets import collate_graph_batch
 from .dataset import StructureDataset, collate_fn
+from .graph_plan import automatic_buckets
 from .lazy_xyz import LazyDataset, get_index_path
 
 
@@ -31,12 +33,24 @@ def build_dataloaders(
         split="train",
         context=context,
     )
+    data = config["data"]
+    balance = data.get("balance_batches", False)
+    if graph_buckets == "auto":
+        graph_buckets = automatic_buckets(
+            path,
+            config,
+            model_params,
+            train_dataset,
+            get_dataset_path(path, config, "train"),
+            context,
+        )
     train_sampler = _build_sampler(
         train_dataset,
         context=context,
         split="train",
         shuffle=config["data"]["shuffle"],
         seed=config["runtime"]["seed"],
+        balance_batch_size=data["batch_size"] if balance else None,
     )
     train_collate = collate_fn
     if graph_buckets:
@@ -270,11 +284,21 @@ def _build_sampler(
     split: str,
     shuffle: bool,
     seed: int,
+    balance_batch_size: int | None = None,
 ):
     if context is None or not context.is_distributed:
         return None
 
     if split == "train":
+        if balance_batch_size is not None:
+            return BalancedDistributedSampler(
+                dataset,
+                num_replicas=context.world_size,
+                rank=context.rank,
+                batch_size=balance_batch_size,
+                shuffle=shuffle,
+                seed=seed,
+            )
         return DistributedSampler(
             dataset,
             num_replicas=context.world_size,

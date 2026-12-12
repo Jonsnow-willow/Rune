@@ -123,13 +123,24 @@ update can be smaller; the distributed sampler can pad the shuffled dataset
 prefix so each rank receives the same number of frames. Schedulers advance at
 epoch boundaries.
 
+Set `data.balance_batches = true` to balance distributed training by atom
+count. Each rank reconstructs the same global batch from the sampler seed
+and epoch, then assigns the largest structures first to ranks with space.
+Each optimizer step keeps the same samples, including repeats and padding.
+Assignments within the step can change and floating-point reductions can
+differ. Evaluation and single-process sampling are unchanged. The cost
+estimate uses frame metadata, so no extra neighbor lists or inter-rank
+communication are needed for assignment. Edge counts can still vary at
+fixed atom count.
+
 To use [CUDA Graph buckets](configuration.md#cuda-graphs-on-one-or-more-gpus)
 with DDP, set `runtime.cuda_graph_buckets` in the same configuration on
 every rank, use one process per GPU and keep `gradient_accumulation_steps = 1`.
 The same launch commands work for eager and graph training. The first time
 a rank encounters a bucket it captures local computation only. PyTorch DDP
 averages gradients before clipping and the optimizer step, including when
-other ranks run an eager batch. The distributed sampler order is unchanged.
+other ranks run an eager batch. Set `runtime.cuda_graph_buckets = "auto"`
+to calibrate on the selected sampler's per-rank batch distribution.
 
 ## Continue a run
 

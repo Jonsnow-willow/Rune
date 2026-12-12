@@ -29,6 +29,7 @@ _SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "persistent_workers": "auto",
         "prefetch_factor": 2,
         "shuffle": True,
+        "balance_batches": False,
         "lazy_threshold_mb": 512.0,
         "max_train_frames": None,
         "max_test_frames": None,
@@ -68,6 +69,8 @@ _SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "compute_descriptor_scaler_once": True,
         "gradient_accumulation_steps": 1,
         "cuda_graph_buckets": [],
+        "cuda_graph_max_buckets": 6,
+        "cuda_graph_sample_size": 1024,
         "gradient_clip_norm": None,
         "descriptor_scaler_max_batches": None,
     },
@@ -223,8 +226,10 @@ def _check_config(config: Mapping[str, Any]) -> None:
     train_files = data["train_file"]
     if isinstance(train_files, str):
         train_files = [train_files]
-    if not isinstance(train_files, list) or not train_files or any(
-        not isinstance(value, str) or not value.strip() for value in train_files
+    if (
+        not isinstance(train_files, list)
+        or not train_files
+        or any(not isinstance(value, str) or not value.strip() for value in train_files)
     ):
         raise ValueError("data.train_file must be a path or a nonempty list of paths.")
     repeats = data["train_repeats"]
@@ -233,7 +238,9 @@ def _check_config(config: Mapping[str, Any]) -> None:
         or len(repeats) != len(train_files)
         or any(type(value) is not int or value < 1 for value in repeats)
     ):
-        raise ValueError("data.train_repeats must contain one positive integer per train_file.")
+        raise ValueError(
+            "data.train_repeats must contain one positive integer per train_file."
+        )
     for label, value in (
         ("data.test_file", data["test_file"]),
         ("finetune.checkpoint", config["finetune"]["checkpoint"]),
@@ -241,6 +248,8 @@ def _check_config(config: Mapping[str, Any]) -> None:
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise ValueError(f"{label} must be a path or omitted.")
     _check_positive_int(data, "batch_size")
+    if type(data["balance_batches"]) is not bool:
+        raise ValueError("data.balance_batches must be true or false.")
     _check_nonnegative_int(data, "num_workers")
     _check_positive_int(data, "frame_stride")
     if data["data_format"] not in {"auto", "eager", "lazy_xyz"}:
@@ -270,15 +279,20 @@ def _check_config(config: Mapping[str, Any]) -> None:
         if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
             raise ValueError(f"loss.{name} must be nonnegative.")
     _check_positive_int(runtime, "gradient_accumulation_steps")
+    _check_positive_int(runtime, "cuda_graph_max_buckets")
+    _check_positive_int(runtime, "cuda_graph_sample_size")
     buckets = runtime["cuda_graph_buckets"]
-    if not isinstance(buckets, list) or any(
-        not isinstance(bucket, list)
-        or len(bucket) != 3
-        or any(type(size) is not int or size < 1 for size in bucket)
-        for bucket in buckets
+    if buckets != "auto" and (
+        not isinstance(buckets, list)
+        or any(
+            not isinstance(bucket, list)
+            or len(bucket) != 3
+            or any(type(size) is not int or size < 1 for size in bucket)
+            for bucket in buckets
+        )
     ):
         raise ValueError(
-            "runtime.cuda_graph_buckets must be a list of positive integer "
+            'runtime.cuda_graph_buckets must be "auto" or a list of positive integer '
             "triples [atoms, radial_edges, angular_edges]."
         )
     _check_nonnegative_int(runtime, "save_every")

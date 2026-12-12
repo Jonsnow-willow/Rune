@@ -115,9 +115,36 @@ file and is not repeated. See [mixed data](training.md#mixed-training-data).
 
 ### CUDA Graphs on one or more GPUs
 
-For Möbius training with one CUDA device per process and `gradient_accumulation_steps = 1`,
-add bucket capacities to the existing `[runtime]` table. For example, a run
-with eight small periodic structures per batch might use
+For Möbius training with one CUDA device per process and
+`gradient_accumulation_steps = 1`, enable automatic sizing in the existing
+configuration. Both options below default to off and work independently.
+
+```toml
+[data]
+balance_batches = true
+
+[runtime]
+cuda_graph_buckets = "auto"
+cuda_graph_sample_size = 1024
+cuda_graph_max_buckets = 6
+```
+
+Rank zero uses a private seeded RNG to sample up to `cuda_graph_sample_size`
+training frames and count actual directed edges at the model cutoffs.
+It simulates local batches including any distributed balancing, splits them
+to reduce padding across all three dimensions and broadcasts up to
+`cuda_graph_max_buckets` capacities. With shuffling off it samples contiguous
+global batches when the sample budget covers a full batch. Both limits must
+be positive integers. The graph count limits captures per rank. It cannot
+guarantee a specific GPU memory footprint. Reduce it if memory is tight.
+
+The main process records the plan and calibration time in
+`logs/cuda_graph_buckets.json`. Resume reuses the plan when file metadata,
+data selection, cutoffs, neighbor limits, batch settings, seed and world
+size match. Unseen shapes can fall back to eager execution.
+
+To set capacities manually, a run with eight small periodic structures per
+batch might use
 
 ```toml
 [runtime]

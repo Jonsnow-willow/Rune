@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
 
@@ -10,7 +11,9 @@ from ..datasets.buckets import Bucket
 from .utilis import independent_virial_components, normalized_loss
 
 
-def training_buckets(runtime, context, plugin_identity) -> tuple[Bucket, ...]:
+def training_buckets(
+    runtime, context, plugin_identity
+) -> tuple[Bucket, ...] | Literal["auto"]:
     buckets = runtime.get("cuda_graph_buckets")
     if not buckets:
         return ()
@@ -25,6 +28,8 @@ def training_buckets(runtime, context, plugin_identity) -> tuple[Bucket, ...]:
                 "and gradient_accumulation_steps = 1. Using eager training."
             )
         return ()
+    if buckets == "auto":
+        return "auto"
     return tuple(tuple(bucket) for bucket in buckets)
 
 
