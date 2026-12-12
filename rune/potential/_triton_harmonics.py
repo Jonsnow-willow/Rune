@@ -17,49 +17,40 @@ def _harmonics(
     zero = tl.full((BLOCK,), 0.0, x.dtype)
     one = zero + 1.0
 
-    # Real and imaginary components of (x + i*y)^m.
-    r2, i2 = x * x - y * y, x * y + y * x
-    r3, i3 = r2 * x - i2 * y, r2 * y + i2 * x
-    re = (one, x, r2, r3, r3 * x - i3 * y)
-    im = (zero, y, i2, i3, r3 * y + i3 * x)
     z2 = z * z
     z3 = z2 * z
     z4 = z3 * z
-    # Z_COEFF_DATA in (l,m) order, followed by the two z derivatives.
-    # fmt: off
-    polar = (
-        z, one,
-        -1.0 + 3.0*z2, z, one,
-        -3.0*z + 5.0*z3, -1.0 + 5.0*z2, z, one,
-        3.0 - 30.0*z2 + 35.0*z4, -3.0*z + 7.0*z3, -1.0 + 7.0*z2, z, one,
-    )
-    dp = (
-        one, zero,
-        6.0*z, one, zero,
-        -3.0 + 15.0*z2, 10.0*z, one, zero,
-        -60.0*z + 140.0*z3, -3.0 + 21.0*z2, 14.0*z, one, zero,
-    )
-    ddp = (
-        zero, zero,
-        6.0*one, zero, zero,
-        30.0*z, 10.0*one, zero, zero,
-        -60.0 + 420.0*z2, 42.0*z, 14.0*one, zero, zero,
-    )
-    # fmt: on
     if ORDER == 2:
         u = tl.load(Tangent + row * 3, valid, other=0.0)
         v = tl.load(Tangent + row * 3 + 1, valid, other=0.0)
         w = tl.load(Tangent + row * 3 + 2, valid, other=0.0)
     gx, gy, gz = zero, zero, zero
     for degree in tl.static_range(1, 5):
+        # Advance the complex phase with its two predecessors. Static
+        # indexing into a tuple of tensors is unsupported on Triton 3.0.
+        a, b = one, zero
+        ar, br, arr, brr = zero, zero, zero, zero
         for m in tl.static_range(0, degree + 1):
-            # Keep tuple indices as compile-time expressions on Triton 2.x.
-            p = polar[degree * (degree + 1) // 2 - 1 + m]
-            dz = dp[degree * (degree + 1) // 2 - 1 + m]
+            # The polar polynomial from Z_COEFF_DATA and its derivatives.
+            if degree == m:
+                p, dz, ddz = one, zero, zero
+            elif degree == m + 1:
+                p, dz, ddz = z, one, zero
+            elif degree == m + 2:
+                p = -1.0 + (2 * degree - 1) * z2
+                dz = (4 * degree - 2) * z
+                ddz = (4 * degree - 2) * one
+            elif degree == m + 3:
+                p = -3.0 * z + (2 * degree - 1) * z3
+                dz = -3.0 + (6 * degree - 3) * z2
+                ddz = (12 * degree - 6) * z
+            else:
+                p = 3.0 - 30.0 * z2 + 35.0 * z4
+                dz = -60.0 * z + 140.0 * z3
+                ddz = -60.0 + 420.0 * z2
             slot = row * 24 + degree * degree - 1
             if m > 0:
                 slot = slot + (2 * m - 1)
-            a, b = re[m], im[m]
             if ORDER == 0:
                 tl.store(Out + slot, a * p, valid)
                 if m > 0:
@@ -72,7 +63,7 @@ def _harmonics(
                 # For complex powers, d/dy = i*d/dx and dyy = -dxx.
                 ax, bx = zero, zero
                 if m > 0:
-                    ax, bx = m * re[m - 1], m * im[m - 1]
+                    ax, bx = m * ar, m * br
                 q = gr * a + gi * b
                 qx = gr * ax + gi * bx
                 qy = gi * ax - gr * bx
@@ -85,11 +76,10 @@ def _harmonics(
                     # tangent directly, without writing per-edge Jacobians.
                     qxx, qxy = zero, zero
                     if m > 1:
-                        axx = m * (m - 1) * re[m - 2]
-                        bxx = m * (m - 1) * im[m - 2]
+                        axx = m * (m - 1) * arr
+                        bxx = m * (m - 1) * brr
                         qxx = gr * axx + gi * bxx
                         qxy = gi * axx - gr * bxx
-                    ddz = ddp[degree * (degree + 1) // 2 - 1 + m]
                     dw = w * dz
                     gx = gx + p * (u * qxx + v * qxy) + dw * qx
                     gy = gy + p * (u * qxy - v * qxx) + dw * qy
@@ -97,6 +87,9 @@ def _harmonics(
                     tl.store(Out + slot, p * (u * ax - v * bx) + dw * a, valid)
                     if m > 0:
                         tl.store(Out + slot + 1, p * (u * bx + v * ax) + dw * b, valid)
+            arr, brr = ar, br
+            ar, br = a, b
+            a, b = a * x - b * y, a * y + b * x
     if ORDER > 0:
         tl.store(DX + row * 3, gx, valid)
         tl.store(DX + row * 3 + 1, gy, valid)
