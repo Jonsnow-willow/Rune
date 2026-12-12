@@ -44,7 +44,8 @@ def _angular_weight(descriptor, energy_gradient, moments):
         coefficients = angular.C3B[start : start + terms].to(moments)
         moment_block = moments[:, :, start : start + terms]
         factors = torch.full_like(coefficients, 4.0)
-        factors[0] = 2.0
+        # Scalar assignment can trigger a host copy during CUDA graph capture.
+        factors[0].fill_(2.0)
         derivative = factors * coefficients * moment_block
         weight[:, :, start : start + terms] = (
             weight[:, :, start : start + terms]

@@ -362,7 +362,9 @@ def chebyshev_basis(r, r_c, k_max):
     fc = torch.where(
         r < r_c, 0.5 * torch.cos(torch.pi * r / r_c) + 0.5, torch.zeros_like(r)
     )
-    x = 2.0 * (r / r_c - 1.0) ** 2 - 1.0
+    # Real and padding edges can exceed the message cutoff. Keep the
+    # recurrence bounded there so multiplication by zero cannot yield NaN.
+    x = 2.0 * (r.clamp_max(r_c) / r_c - 1.0) ** 2 - 1.0
     half_fc = 0.5 * fc
     fn = [torch.ones_like(x)]
     if k_max > 1:
@@ -529,6 +531,9 @@ class AngularDescriptor(nn.Module):
         self.register_buffer("C4B", torch.tensor(C4B_VALUES, dtype=torch.float32))
         self.register_buffer("C5B", torch.tensor(C5B_VALUES, dtype=torch.float32))
         self.register_buffer("C4B2", torch.tensor(C4B2_VALUES, dtype=torch.float32))
+        # Warm-up populates this cache before CUDA graph capture. Keep the
+        # original precision for each dtype even across model.float().double().
+        self._orthonormal_scales = {}
         for L, data in Z_COEFF_DATA.items():
             tensor = torch.tensor(data, dtype=torch.float32)
             self.register_buffer(f"Z{L}", tensor)
@@ -638,11 +643,16 @@ class AngularDescriptor(nn.Module):
         Construct from the original constants in the requested precision; no
         new persistent buffer is added to historical descriptor checkpoints.
         """
-        size = l_max * (l_max + 2)
-        metric = reference.new_tensor(C3B_VALUES[:size]) * 2.0
-        for order in range(1, l_max + 1):
-            metric[order * order - 1] *= 0.5
-        return metric.sqrt()
+        key = (reference.device, reference.dtype, l_max)
+        if key not in self._orthonormal_scales:
+            # An inference call may precede training with the same model.
+            with torch.inference_mode(False):
+                size = l_max * (l_max + 2)
+                metric = reference.new_tensor(C3B_VALUES[:size]) * 2.0
+                for order in range(1, l_max + 1):
+                    metric[order * order - 1] *= 0.5
+                self._orthonormal_scales[key] = metric.sqrt()
+        return self._orthonormal_scales[key]
 
     def normalized_moments(self, moments, l_max):
         size = l_max * (l_max + 2)
@@ -804,21 +814,28 @@ class Descriptor(nn.Module):
         params["has_q_134"] = has_q_134
 
     @staticmethod
-    def _pair_geometry(types, positions, neighbors, offsets):
-        mask = neighbors != -1
-        max_neighbors = neighbors.shape[1]
-        center_grid = (
-            torch.arange(positions.shape[0], device=positions.device)
-            .unsqueeze(1)
-            .expand(-1, max_neighbors)
-        )
-        center = center_grid[mask]
-        neighbor = neighbors[mask]
-        vectors = (
-            positions[neighbor]
-            + offsets.to(device=positions.device, dtype=positions.dtype)[mask]
-            - positions[center]
-        )
+    def _pair_geometry(positions, batch, kind, track_geometry):
+        offsets = batch[f"{kind}_offsets"]
+        if not track_geometry:
+            offsets = offsets.detach()
+        offsets = offsets.to(positions)
+        edges = batch.get(f"{kind}_edges")
+        if edges is not None:
+            # Packed edges have a fixed shape during CUDA graph replay. Their
+            # periodic offsets are already in the same order as the columns.
+            if edges.ndim != 2 or edges.shape[0] != 2 or edges.dtype != torch.long:
+                raise ValueError(f"{kind}_edges must have shape [2, E] and dtype int64.")
+            if offsets.shape != (edges.shape[1], 3):
+                raise ValueError(f"Packed {kind}_offsets must have shape [E, 3].")
+            center, neighbor = edges.unbind(0)
+        else:
+            neighbors = batch[f"{kind}_neighbors"]
+            mask = neighbors != -1
+            center_grid = torch.arange(positions.shape[0], device=positions.device)
+            center = center_grid[:, None].expand_as(neighbors)[mask]
+            neighbor = neighbors[mask]
+            offsets = offsets[mask]
+        vectors = positions[neighbor] + offsets - positions[center]
         distances = torch.linalg.norm(vectors, dim=-1)
         inverse_distance = torch.reciprocal(torch.clamp(distances, min=1.0e-12))
         return center, neighbor, vectors, distances, inverse_distance
@@ -826,19 +843,12 @@ class Descriptor(nn.Module):
     def compute_state(self, batch, track_geometry=False):
         types = batch["types"]
         positions = batch["positions"]
-        radial_offsets = batch["radial_offsets"]
-        angular_offsets = batch["angular_offsets"]
         if not track_geometry:
             positions = positions.detach()
-            radial_offsets = radial_offsets.detach()
-            angular_offsets = angular_offsets.detach()
 
         n_atoms = positions.shape[0]
         pi_rad, pj_rad, rij_rad, dij_rad, inv_rad = self._pair_geometry(
-            types,
-            positions,
-            batch["radial_neighbors"],
-            radial_offsets,
+            positions, batch, "radial", track_geometry
         )
         fk_rad, fkp_rad = _chebyshev_basis_with_derivative(
             dij_rad, self.radial.r_c, self.radial.k_max
@@ -855,10 +865,7 @@ class Descriptor(nn.Module):
             q_radial = q_radial + self.radial.c_table.sum() * 0.0
 
         pi_ang, pj_ang, rij_ang, dij_ang, inv_ang = self._pair_geometry(
-            types,
-            positions,
-            batch["angular_neighbors"],
-            angular_offsets,
+            positions, batch, "angular", track_geometry
         )
         fk_ang, fkp_ang = _chebyshev_basis_with_derivative(
             dij_ang, self.angular.r_c, self.angular.k_max

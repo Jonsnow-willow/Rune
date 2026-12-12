@@ -107,10 +107,45 @@ handled by the training workflow. Omitted settings use the listed defaults.
 | `runtime` checkpoints | `save_every = 1`, `keep_every = 0`, `export_every = 0`; optional `resume` path |
 | `runtime` initialization | `resume_model_only = false`, `resume_reset_best = false`, `compute_descriptor_scaler_once = true`, optional `descriptor_scaler_max_batches` |
 | `runtime` logging | `progress_log_interval = 0` |
+| `runtime` CUDA Graphs | `cuda_graph_buckets = []` (off) |
 
 `train_file` may be a list. `train_repeats` supplies one positive integer per
 training source; omission means one copy of each. The test dataset is a single
 file and is not repeated. See [mixed data](training.md#mixed-training-data).
+
+### Single-GPU CUDA Graphs
+
+For Möbius training on one CUDA device with `gradient_accumulation_steps = 1`,
+add bucket capacities to the existing `[runtime]` table. For example, a run
+with eight small periodic structures per batch might use
+
+```toml
+[runtime]
+cuda_graph_buckets = [
+  [115, 4608, 2624],
+  [128, 5888, 3392],
+  [144, 7936, 4608],
+]
+```
+
+Each row specifies the maximum **real atoms, directed radial edges and
+directed angular edges in a whole batch**, including periodic images.
+Choose the capacities from observed batch sizes for your cutoffs and data.
+List smaller buckets first. RUNE uses the first row that fits all three
+counts and preserves the sampler order. Padding lives in a disconnected
+structure excluded from descriptor scaling, losses and metrics.
+
+The first use of each bucket warms up and captures forward, loss and backward.
+Gradient clipping, AdamW, validation and checkpointing run outside the graph.
+Each captured bucket reserves GPU memory until training ends. Check the
+per-epoch replay and eager counts before adding more buckets. Captures are
+rebuilt after resume and floating-point reduction order can change.
+
+Overflow, an empty edge set, a short final batch, no energy labels or missing
+labels for a requested derivative select the ordinary training path for that
+batch. Partial energy and virial masks are supported. CPU, other plugins,
+distributed training and gradient accumulation use ordinary training throughout.
+Remove the setting or use an empty list to disable capture.
 
 ### Learning-rate schedules
 

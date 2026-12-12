@@ -13,7 +13,8 @@ from ..runtime.distributed import DistributedContext, unwrap_model
 from ..runtime.checkpoint import Checkpoint, create_output_dirs
 from ..runtime.logging import MetricsLogger
 from ..runtime.random import seed_all
-from .utilis import independent_virial_components
+from .cuda_graph import CudaGraphCache, training_buckets
+from .utilis import independent_virial_components, normalized_loss
 
 
 LOSS_TERMS = ("energy", "forces", "virial")
@@ -79,8 +80,14 @@ class GradientTrainer:
 
         model.to(self.device)
         self.model = self.context.wrap_model(model, ddp_options=ddp_options)
+        buckets = training_buckets(runtime, self.context, plugin_identity)
+        self.graphs = None
+        if buckets:
+            self.graphs = CudaGraphCache(
+                self.model, [config["loss"][name] for name in LOSS_TERMS], self.device
+            )
         self.train_loader, self.test_loader = build_dataloaders(
-            self.path, config, model_params, context=self.context
+            self.path, config, model_params, context=self.context, graph_buckets=buckets
         )
         self.optimizer = _build_optimizer(self.model, config["optimizer"])
         self.scheduler = _build_scheduler(
@@ -289,6 +296,7 @@ class GradientTrainer:
         self.optimizer.zero_grad(set_to_none=True)
         total_steps = len(self.train_loader)
         iterator = iter(self.train_loader)
+        replays = 0
 
         for window_start in range(0, total_steps, accumulation_steps):
             window_size = min(accumulation_steps, total_steps - window_start)
@@ -297,29 +305,37 @@ class GradientTrainer:
             data_seconds += time.perf_counter() - data_start
 
             count_start = time.perf_counter()
-            normalization_counts = self._global_loss_counts(window_batches)
+            # Only single-device, single-batch windows can be captured. Their
+            # counts are reduced from fixed-size label masks inside the graph.
+            packed = self.graphs is not None and "graph_bucket" in window_batches[0]
+            if not packed:
+                normalization_counts = self._global_loss_counts(window_batches)
             compute_seconds += time.perf_counter() - count_start
 
             for window_index, batch in enumerate(window_batches):
                 step = window_start + window_index + 1
                 compute_start = time.perf_counter()
-                batch = self._prepare_batch(batch)
                 should_step = window_index == window_size - 1
-                sync_context = nullcontext()
-                if (
-                    self.context.is_distributed
-                    and not should_step
-                    and hasattr(self.model, "no_sync")
-                ):
-                    sync_context = self.model.no_sync()
-                with sync_context:
-                    prediction = self.model(batch)
-                    loss, loss_statistics = self._compute_loss(
-                        prediction,
-                        batch,
-                        normalization_counts=normalization_counts,
-                    )
-                    loss.backward()
+                if packed:
+                    loss_statistics = self.graphs.run(batch)
+                    replays += 1
+                else:
+                    batch = self._prepare_batch(batch)
+                    sync_context = nullcontext()
+                    if (
+                        self.context.is_distributed
+                        and not should_step
+                        and hasattr(self.model, "no_sync")
+                    ):
+                        sync_context = self.model.no_sync()
+                    with sync_context:
+                        prediction = self.model(batch)
+                        loss, loss_statistics = self._compute_loss(
+                            prediction,
+                            batch,
+                            normalization_counts=normalization_counts,
+                        )
+                        loss.backward()
                 if should_step:
                     self._clip_gradients()
                     self.optimizer.step()
@@ -340,6 +356,14 @@ class GradientTrainer:
                     data_seconds=data_seconds,
                     compute_seconds=compute_seconds,
                 )
+        if self.graphs is not None:
+            wait_start = time.perf_counter()
+            torch.cuda.current_stream(self.device).synchronize()
+            compute_seconds += time.perf_counter() - wait_start
+            print(
+                f"CUDA Graphs: {replays}/{batches} replays, "
+                f"{batches - replays} eager, {len(self.graphs.steps)} cached"
+            )
         return self._finalize_metrics(
             loss_sums=loss_sums,
             loss_counts=loss_counts,
@@ -404,19 +428,12 @@ class GradientTrainer:
         # DDP averages gradients across ranks. Multiplying each local numerator by
         # world_size therefore produces a true global sum/global-count gradient.
         ddp_scale = float(self.context.world_size if self.context.is_distributed else 1)
-        safe_counts = normalization_counts.to(
-            device=statistics["sums"].device,
-            dtype=statistics["sums"].dtype,
-        ).clamp_min(1.0)
-        active_terms = (normalization_counts > 0).to(
-            device=statistics["sums"].device,
-            dtype=statistics["sums"].dtype,
-        )
         loss_weights = statistics["sums"].new_tensor(
             [weights[name] for name in LOSS_TERMS]
         )
-        normalized_terms = statistics["sums"] * ddp_scale / safe_counts * active_terms
-        loss = torch.sum(loss_weights * normalized_terms)
+        loss = normalized_loss(
+            statistics["sums"], normalization_counts, loss_weights, ddp_scale
+        )
         return loss, statistics
 
     def _loss_statistics(self, prediction, batch) -> dict[str, torch.Tensor]:

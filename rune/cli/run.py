@@ -67,6 +67,7 @@ _SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "progress_log_interval": 0,
         "compute_descriptor_scaler_once": True,
         "gradient_accumulation_steps": 1,
+        "cuda_graph_buckets": [],
         "gradient_clip_norm": None,
         "descriptor_scaler_max_batches": None,
     },
@@ -269,6 +270,17 @@ def _check_config(config: Mapping[str, Any]) -> None:
         if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
             raise ValueError(f"loss.{name} must be nonnegative.")
     _check_positive_int(runtime, "gradient_accumulation_steps")
+    buckets = runtime["cuda_graph_buckets"]
+    if not isinstance(buckets, list) or any(
+        not isinstance(bucket, list)
+        or len(bucket) != 3
+        or any(type(size) is not int or size < 1 for size in bucket)
+        for bucket in buckets
+    ):
+        raise ValueError(
+            "runtime.cuda_graph_buckets must be a list of positive integer "
+            "triples [atoms, radial_edges, angular_edges]."
+        )
     _check_nonnegative_int(runtime, "save_every")
     _check_nonnegative_int(runtime, "keep_every")
     _check_nonnegative_int(runtime, "export_every")

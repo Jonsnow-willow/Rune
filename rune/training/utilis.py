@@ -27,3 +27,11 @@ def independent_virial_components(virial: torch.Tensor) -> torch.Tensor:
     raise ValueError(
         f"Expected virial tensors with 6 or 9 components, got shape {tuple(virial.shape)}."
     )
+
+
+def normalized_loss(sums, counts, weights, ddp_scale=1.0):
+    """Weight the per-term means, omitting loss terms with no labels."""
+    safe_counts = counts.to(sums).clamp_min(1.0)
+    active_terms = (counts > 0).to(sums)
+    normalized_terms = sums * ddp_scale / safe_counts * active_terms
+    return torch.sum(weights * normalized_terms)

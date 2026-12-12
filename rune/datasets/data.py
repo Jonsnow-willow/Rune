@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 from torch.utils.data import ConcatDataset, DataLoader, Sampler
@@ -8,6 +9,7 @@ from torch.utils.data.distributed import DistributedSampler
 from ase.io import read
 
 from ..runtime.distributed import DistributedContext
+from .buckets import collate_graph_batch
 from .dataset import StructureDataset, collate_fn
 from .lazy_xyz import LazyDataset, get_index_path
 
@@ -17,6 +19,8 @@ def build_dataloaders(
     config: dict,
     model_params: dict,
     context: DistributedContext | None = None,
+    *,
+    graph_buckets=(),
 ):
     options = get_dataloader_options(config, context)
 
@@ -34,12 +38,21 @@ def build_dataloaders(
         shuffle=config["data"]["shuffle"],
         seed=config["runtime"]["seed"],
     )
+    train_collate = collate_fn
+    if graph_buckets:
+        train_collate = partial(
+            collate_graph_batch,
+            buckets=graph_buckets,
+            params=model_params,
+            batch_size=config["data"]["batch_size"],
+            loss=config["loss"],
+        )
     train_loader = DataLoader(
         train_dataset,
         batch_size=config["data"]["batch_size"],
         shuffle=config["data"]["shuffle"] if train_sampler is None else False,
         sampler=train_sampler,
-        collate_fn=collate_fn,
+        collate_fn=train_collate,
         **options,
     )
 

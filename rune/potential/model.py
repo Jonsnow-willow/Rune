@@ -371,7 +371,11 @@ class Mobius(nn.Module):
             forces = None
             atomic_virial = None
 
-        structure_ids = _structure_ids(batch["n_atoms_per_structure"], energies.device)
+        structure_ids = batch.get("structure_ids")
+        if structure_ids is None:
+            structure_ids = _structure_ids(batch["n_atoms_per_structure"], energies.device)
+        elif structure_ids.shape != energies.shape or structure_ids.dtype != torch.long:
+            raise ValueError("structure_ids must have shape [N] and dtype int64.")
         n_structures = int(batch["n_atoms_per_structure"].numel())
         total_energy = energies.new_zeros(n_structures)
         total_energy.scatter_add_(0, structure_ids, energies)
@@ -423,6 +427,9 @@ class Mobius(nn.Module):
                     values = self.descriptor.compute_state(
                         moved, track_geometry=False
                     ).values
+                    if "num_real_atoms" in batch:
+                        # A bucket's disconnected padding atoms are not samples.
+                        values = values[:batch["num_real_atoms"]]
                     if values.numel() == 0:
                         continue
                     current_min = torch.amin(values, dim=0)
