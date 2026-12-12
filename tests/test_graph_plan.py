@@ -18,6 +18,7 @@ from rune.training.cuda_graph import training_buckets
 
 
 def _check_parallel_plan(rank, path):
+    check = unittest.TestCase()
     ctx = DistributedContext(rank, rank, 2, "gloo", torch.device("cpu"))
     dist.init_process_group(
         "gloo",
@@ -47,21 +48,18 @@ def _check_parallel_plan(rank, path):
             dataset.reset_mock()
         plan = automatic_buckets(path, *args, ctx)
         if rank == 0:
-            assert plan == expected
+            check.assertEqual(plan, expected)
         indices = random.Random(42).sample(range(15), 9)
-        assert [c.args[0] for c in dataset.__getitem__.call_args_list] == sorted(
-            indices[rank::2]
-        )
+        reads = [c.args[0] for c in dataset.__getitem__.call_args_list]
+        check.assertEqual(reads, sorted(indices[rank::2]))
         dataset.reset_mock()
         config["runtime"]["resume"] = "last.pt"
-        assert automatic_buckets(path, *args, ctx) == plan
+        check.assertEqual(automatic_buckets(path, *args, ctx), plan)
         dataset.__getitem__.assert_not_called()
         config["runtime"]["resume"] = None
         if rank == 1:
             dataset.__getitem__.side_effect = OSError("invalid frame")
-        with unittest.TestCase().assertRaisesRegex(
-            RuntimeError, "rank 1: OSError: invalid frame"
-        ):
+        with check.assertRaisesRegex(RuntimeError, "rank 1: OSError: invalid frame"):
             automatic_buckets(path, *args, ctx)
     finally:
         dist.destroy_process_group()
