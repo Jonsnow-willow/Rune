@@ -2,10 +2,10 @@
 
 [Documentation](README.md) · [Model cards](../models/README.md)
 
-Use a checkpoint from a run with `plugin = "rune.potential"`. All four
-architectures support the same ASE interface. The example assumes a model
-trained on silicon and a run directory of `runs/my-model`.
-See [training](training.md) to produce the checkpoint.
+Use the bundled Earth or Mars weights, or a checkpoint from a
+[training run](training.md) with `plugin = "rune.potential"`.
+All four architectures support the same ASE interface. Run these examples
+from the repository root.
 
 ## ASE energy, forces, and stress
 
@@ -14,7 +14,7 @@ from ase.build import bulk
 from rune.potential.plugin import build_calculator
 
 atoms = bulk("Si", "diamond", a=5.43, cubic=True)
-atoms.calc = build_calculator("runs/my-model/checkpoints/best.pt", device="cpu")
+atoms.calc = build_calculator("models/mobius-earth/model.pt", device="cpu")
 
 energy = atoms.get_potential_energy()
 forces = atoms.get_forces()
@@ -39,7 +39,7 @@ from rune.potential.plugin import build_calculator
 
 atoms = molecule("H2O")
 atoms.calc = build_calculator(
-    "runs/water/checkpoints/best.pt", device="cpu", compute_stress=False,
+    "models/mobius-earth/model.pt", device="cpu", compute_stress=False,
 )
 print(atoms.get_potential_energy())
 print(atoms.get_forces())
@@ -70,7 +70,7 @@ from rune.potential.plugin import build_calculator
 
 atoms = bulk("Si", "diamond", a=5.43, cubic=True).repeat((2, 2, 2))
 atoms.calc = build_calculator(
-    "runs/my-model/checkpoints/best.pt",
+    "models/mobius-mars/model.pt",
     device="cuda",
     skin=0.3,
     prefetch_forces=True,
@@ -120,7 +120,7 @@ measure inference, since ASE returns cached properties for an unchanged frame.
 ```python
 from rune.potential.plugin import load_model
 
-model = load_model("runs/my-model/checkpoints/best.pt", device="cpu")
+model = load_model("models/mobius-mars/model.pt", device="cpu")
 print(model.params)
 ```
 

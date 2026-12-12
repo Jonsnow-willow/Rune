@@ -1,6 +1,5 @@
-# Equivariant 5M fine-tuning: 8 GPUs x batch 32 x accumulation 1 = 256.
 [model]
-plugin = "rune.mobius"
+plugin = "rune.potential"
 
 [model.params]
 elements = [
@@ -32,10 +31,9 @@ hidden_dim = 256
 blocks = 4
 ffn_dim = 512
 activation = "silu"
-message_layers = 2
-message_mode = "equivariant"
-equivariant_channels = 32
-equivariant_l_max = 4
+message_layers = 0
+state_l_max = 0
+angular_channels = 32
 message_dim = 192
 pair_dim = 16
 message_groups = 8
@@ -45,15 +43,11 @@ norm_eps = 1.0e-8
 max_neighbors_radial = 819
 max_neighbors_angular = 819
 
-[finetune]
-checkpoint = "../../parents/pretrain-epoch-0006.pt"
-
 [data]
-train_file = ["../../data/salex.xyz", "../../data/mptrj.xyz"]
-train_repeats = [1, 8]
+train_file = "../../data/omat24.xyz"
 data_format = "lazy_xyz"
 frame_stride = 1
-batch_size = 32
+batch_size = 16
 num_workers = 4
 pin_memory = "auto"
 persistent_workers = "auto"
@@ -64,15 +58,16 @@ cache_index = true
 
 [optimizer]
 name = "adamw"
-epochs = 1
-learning_rate = 1.0e-4
+epochs = 6
+learning_rate = 1.0e-3
 weight_decay = 1.0e-4
 beta1 = 0.9
 beta2 = 0.999
 eps = 1.0e-8
 
 [scheduler]
-name = "none"
+name = "cosine"
+min_learning_rate = 1.0e-5
 
 [loss]
 energy = 1.0
@@ -85,7 +80,7 @@ seed = 42
 save_every = 1
 keep_every = 1
 export_every = 0
-progress_log_interval = 100
+progress_log_interval = 20
 compute_descriptor_scaler_once = true
 descriptor_scaler_max_batches = 128
 gradient_accumulation_steps = 1

@@ -2,7 +2,7 @@
 
 [Documentation](README.md) · [Inference with ASE](inference.md)
 
-To deploy a current training checkpoint in GPUMD, export `mobius.txt`,
+To deploy Earth, Mars or a current training checkpoint in GPUMD, export `mobius.txt`,
 compile GPUMD with the Möbius CUDA adapter and prepare your simulation inputs. GPUMD reads the exported text potential;
 the `.pt` file is used by RUNE's Python interface.
 
@@ -14,14 +14,16 @@ PyTorch, or LibTorch.
 
 ## Export a checkpoint
 
-Generate a text potential from your training checkpoint.
+Generate separate text potentials for [Earth and Mars](../models/README.md).
+For your own model, pass the path to its training checkpoint to `load_model`.
 
 ```bash
 python - <<'PY'
 from rune.potential.plugin import load_model, export_model
 
-model = load_model("runs/my-model/checkpoints/best.pt", device="cpu")
-export_model(model, "runs/gpumd/mobius.txt")
+for name in ("earth", "mars"):
+    model = load_model(f"models/mobius-{name}/model.pt", device="cpu")
+    export_model(model, f"runs/gpumd/{name}/mobius.txt")
 PY
 ```
 
@@ -70,10 +72,10 @@ With `GPUMD_MOBIUS` disabled, the native evaluator is not compiled.
 ## Run a simulation
 
 Prepare your GPUMD structure and `run.in` alongside the exported potential.
-For the example above, the simulation directory should contain:
+For Earth, the simulation directory should contain
 
 ```text
-runs/gpumd/
+runs/gpumd/earth/
 ├── mobius.txt
 ├── model.xyz
 └── run.in

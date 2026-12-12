@@ -210,6 +210,13 @@ class NativeGPUMDTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.run_model(model_for(mode), self.small_atoms(), mode+"-small")
 
+    def test_published_earth_and_mars(self):
+        models = Path(__file__).resolve().parents[1] / "models"
+        for name in ("mobius-earth", "mobius-mars"):
+            with self.subTest(model=name):
+                model = load_model(models / name / "model.pt", device="cpu")
+                self.run_model(model.double().eval(), self.small_atoms(), name, steps=3)
+
     def test_modes_large_cell_gpu_bins(self):
         atoms = Atoms("FeCFeCFeC", positions=[[.2,.3,.4],[19.2,.6,.4],[2.,1.,.7],
                       [8.,7.,9.],[9.8,7.2,8.1],[14.,14.,14.]],

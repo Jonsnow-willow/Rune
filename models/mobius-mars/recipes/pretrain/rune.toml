@@ -1,6 +1,5 @@
-# Pretraining: 16 GPUs x batch 16 x accumulation 1 = 256 structures.
 [model]
-plugin = "rune.mobius"
+plugin = "rune.potential"
 
 [model.params]
 elements = [
@@ -32,10 +31,9 @@ hidden_dim = 256
 blocks = 4
 ffn_dim = 512
 activation = "silu"
-message_layers = 2
-message_mode = "equivariant"
-equivariant_channels = 32
-equivariant_l_max = 4
+message_layers = 0
+state_l_max = 4
+angular_channels = 32
 message_dim = 192
 pair_dim = 16
 message_groups = 8
@@ -68,7 +66,6 @@ beta2 = 0.999
 eps = 1.0e-8
 
 [scheduler]
-# New six-epoch cosine schedule, stepped at epoch boundaries.
 name = "cosine"
 min_learning_rate = 1.0e-5
 

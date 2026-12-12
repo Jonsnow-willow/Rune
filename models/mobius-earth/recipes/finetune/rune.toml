@@ -1,5 +1,5 @@
 [model]
-plugin = "rune.mobius"
+plugin = "rune.potential"
 
 [model.params]
 elements = [
@@ -27,26 +27,31 @@ has_q_112 = 1
 has_q_123 = 1
 has_q_233 = 1
 has_q_134 = 1
-hidden_dim = 128
+hidden_dim = 256
 blocks = 4
-ffn_dim = 256
+ffn_dim = 512
 activation = "silu"
-message_layers = 2
-message_dim = 96
+message_layers = 0
+state_l_max = 0
+angular_channels = 32
+message_dim = 192
 pair_dim = 16
 message_groups = 8
-vector_channels = 8
 message_basis_size = 17
 message_cutoff = 6.0
 norm_eps = 1.0e-8
 max_neighbors_radial = 819
 max_neighbors_angular = 819
 
+[finetune]
+checkpoint = "../pretrain/checkpoints/epoch-0006.pt"
+
 [data]
-train_file = "../../data/omat24.xyz"
+train_file = ["../../data/salex.xyz", "../../data/mptrj.xyz"]
+train_repeats = [1, 8]
 data_format = "lazy_xyz"
 frame_stride = 1
-batch_size = 16
+batch_size = 32
 num_workers = 4
 pin_memory = "auto"
 persistent_workers = "auto"
@@ -57,16 +62,15 @@ cache_index = true
 
 [optimizer]
 name = "adamw"
-epochs = 40
-learning_rate = 1.0e-3
-weight_decay = 1.0e-4
+epochs = 1
+learning_rate = 0.0001
+weight_decay = 0.0001
 beta1 = 0.9
 beta2 = 0.999
-eps = 1.0e-8
+eps = 1e-08
 
 [scheduler]
-name = "cosine"
-min_learning_rate = 1.0e-5
+name = "none"
 
 [loss]
 energy = 1.0
@@ -77,9 +81,9 @@ virial = 0.1
 device = "cuda"
 seed = 42
 save_every = 1
+keep_every = 1
 export_every = 0
-progress_log_interval = 20
-compute_descriptor_scaler_once = true
-descriptor_scaler_max_batches = 128
+progress_log_interval = 100
 gradient_accumulation_steps = 1
 gradient_clip_norm = 5.0
+compute_descriptor_scaler_once = true

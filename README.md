@@ -31,23 +31,25 @@ For development, use `python -m pip install -e .`. The equivalent module CLI is
 from this source checkout.
 See [environment setup](docs/installation.md) for Windows and CUDA details.
 
-## Archived Möbius-OAM models
+## Möbius-OAM models
 
-The [OAM catalog](models/README.md) records the published Local, MP and EQ
-weights, original recipes and benchmark scores. Those artifacts use the
-earlier model format. The instructions below use a checkpoint from a current
-training run.
+[Earth](models/mobius-earth/README.md) and [Mars](models/mobius-mars/README.md)
+include trained weights for 89 elements and recipes for `rune.potential`.
+Earth uses local invariant features. Mars adds angular states up to order four.
+See the [model catalog](models/README.md) for both recipes and checksums.
+The earlier Local, MP and EQ weights remain on [main](https://github.com/Jonsnow-willow/Rune/tree/main/models).
 
 ## Use a trained model
 
-After training a model that includes Si in `runs/my-model`, evaluate a silicon cell with ASE.
+Evaluate a silicon cell with Earth, or substitute `models/mobius-mars/model.pt`
+or a training checkpoint that includes Si.
 
 ```python
 from ase.build import bulk
 from rune.potential.plugin import build_calculator
 
 atoms = bulk("Si", "diamond", a=5.43, cubic=True)
-atoms.calc = build_calculator("runs/my-model/checkpoints/best.pt", device="cpu")
+atoms.calc = build_calculator("models/mobius-earth/model.pt", device="cpu")
 
 print("Energy (eV):", atoms.get_potential_energy())
 print("Forces (eV/Å):", atoms.get_forces())
@@ -83,12 +85,12 @@ the run layout and checkpoint path.
 
 ## Deploy in GPUMD
 
-Export a native text potential from a current training checkpoint.
+Export a native text potential from either model or a current training checkpoint.
 
 ```python
 from rune.potential.plugin import load_model, export_model
 
-model = load_model("runs/my-model/checkpoints/best.pt", device="cpu")
+model = load_model("models/mobius-earth/model.pt", device="cpu")
 export_model(model, "runs/gpumd/mobius.txt")
 ```
 
