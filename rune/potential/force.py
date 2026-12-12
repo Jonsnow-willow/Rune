@@ -7,12 +7,14 @@ parameters.
 
 import torch
 
+from .descriptor import pair_coefficients
+
 
 def _type_contraction(basis, center, neighbor, types, coefficients):
     if center.numel() == 0:
         return basis.new_zeros((0, coefficients.shape[2]))
-    pair_coefficients = coefficients[types[center], types[neighbor]]
-    return torch.einsum("pnk,pk->pn", pair_coefficients, basis)
+    rows = pair_coefficients(coefficients, types, center, neighbor)
+    return torch.einsum("pnk,pk->pn", rows, basis)
 
 
 def _extra_gradient(moments, coefficients, output, left, right):
@@ -200,7 +202,7 @@ def contract_forces(
         )
         if moment_gradient is not None:
             angular_weight = angular_weight + moment_gradient
-        pair_weight = angular_weight[angular.center]
+        pair_weight = angular_weight.index_select(0, angular.center)
         angular_radial_derivative = _type_contraction(
             angular.basis_derivative,
             angular.center,

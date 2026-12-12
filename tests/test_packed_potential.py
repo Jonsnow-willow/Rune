@@ -6,10 +6,29 @@ import torch
 
 from rune.datasets.buckets import pack_graph_batch
 from rune.datasets.dataset import collate_fn
+from rune.potential.descriptor import pair_coefficients
 from test_mobius_equivariant import _batch, _model
 
 
 class PackedPotentialTests(unittest.TestCase):
+    def test_directed_pairs_share_gradients_across_repeated_edges(self):
+        table = (
+            torch.arange(24, dtype=torch.float64).reshape(2, 2, 2, 3).requires_grad_()
+        )
+        types = torch.tensor([0, 1, 0])
+        center = torch.tensor([1, 1, 0, 2, 0, 0])
+        neighbor = torch.tensor([0, 2, 1, 0, 1, 0])
+        reference = table[types[center], types[neighbor]]
+        actual = pair_coefficients(table, types, center, neighbor)
+        torch.testing.assert_close(actual, reference)
+
+        def derivatives(rows):
+            (first,) = torch.autograd.grad(rows.pow(3).sum(), table, create_graph=True)
+            (second,) = torch.autograd.grad(first.sum(), table)
+            return first, second
+
+        torch.testing.assert_close(derivatives(actual), derivatives(reference))
+
     def test_padding_beyond_message_cutoff_has_finite_gradients(self):
         model = (
             _model("cpu", rcut_radial=8.0, message_cutoff=2.0, message_basis_size=32)

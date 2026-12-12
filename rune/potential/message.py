@@ -95,13 +95,11 @@ class _ScalarMessageBlock(nn.Module):
         cutoff: torch.Tensor,
     ) -> torch.Tensor:
         gates = torch.sigmoid(self.group_gate(edge_hidden)) * cutoff.unsqueeze(-1)
-        values = self.value_projection(normalized)[neighbor]
+        values = self.value_projection(normalized).index_select(0, neighbor)
         grouped_values = values.reshape(-1, self.message_groups, self.group_width)
         edge_values = (grouped_values * gates.unsqueeze(-1)).reshape(-1, self.hidden_dim)
         scalar_message = normalized.new_zeros(normalized.shape)
-        return scalar_message.scatter_add_(
-            0, center.unsqueeze(-1).expand_as(edge_values), edge_values
-        )
+        return scalar_message.index_add_(0, center, edge_values)
 
     def _empty_scalar_message(self, hidden: torch.Tensor) -> torch.Tensor:
         # Keep the full block in the training graph on ranks with no edges.
@@ -152,12 +150,10 @@ class MessageBlock(_ScalarMessageBlock):
         scalar = self._scalar_message(normalized, center, neighbor, edge_hidden, cutoff)
         if self.angular_channels:
             vector_gates = torch.sigmoid(self.vector_gate(edge_hidden)) * cutoff.unsqueeze(-1)
-            source = self.vector_source(normalized)[neighbor]
+            source = self.vector_source(normalized).index_select(0, neighbor)
             edge_vectors = (vector_gates * source).unsqueeze(-1) * unit_vectors.unsqueeze(1)
             vector_sum = hidden.new_zeros((n_atoms, self.angular_channels, 3))
-            vector_sum.scatter_add_(
-                0, center.view(-1, 1, 1).expand_as(edge_vectors), edge_vectors
-            )
+            vector_sum.index_add_(0, center, edge_vectors)
             mixed = self.vector_mix(vector_sum.transpose(1, 2)).transpose(1, 2)
             invariants = mixed.square().sum(dim=-1)
         else:
@@ -205,29 +201,29 @@ class AngularStateMessageBlock(_ScalarMessageBlock):
             scalar = self._scalar_message(
                 self.input_norm(hidden), center, neighbor, edge_hidden, cutoff
             )
-            bases = harmonics.split(widths, dim=-1)
+            # Pack each order once per atom before gathering entire rows per edge.
+            states = [state.contiguous() for state in states]
+            bases = [basis.unsqueeze(1) for basis in harmonics.split(widths, dim=-1)]
             center_probes, neighbor_probes = [], []
             for order, (state, basis) in enumerate(zip(states, bases), start=1):
-                center_probes.append((state[center] * basis[:, None]).sum(dim=-1))
+                center_probes.append((state.index_select(0, center) * basis).sum(dim=-1))
                 neighbor_probes.append(
-                    ((-1) ** order) * (state[neighbor] * basis[:, None]).sum(dim=-1)
+                    ((-1) ** order) * (state.index_select(0, neighbor) * basis).sum(dim=-1)
                 )
             gate_input = torch.cat([edge_hidden, *center_probes, *neighbor_probes], dim=-1)
-            gates = self.direction_gates(gate_input).tanh().reshape(
-                center.numel(), 2, self.l_max, self.angular_channels
-            )
-            transport, injection = gates.unbind(dim=1)
+            gates = self.direction_gates(gate_input).tanh()
+            parts = gates.split(self.angular_channels, dim=-1)
+            transport, injection = parts[: self.l_max], parts[self.l_max :]
 
             updated = []
+            cutoff = cutoff.view(-1, 1, 1)
             for index, (state, basis, mix) in enumerate(zip(states, bases, self.direction_mix)):
-                transported = mix(state.transpose(1, 2)).transpose(1, 2)[neighbor]
-                message = cutoff[:, None, None] * (
-                    transport[:, index, :, None] * transported
-                    + injection[:, index, :, None] * basis[:, None]
+                mixed = mix(state.transpose(1, 2)).transpose(1, 2).contiguous()
+                message = cutoff * (
+                    transport[index].unsqueeze(-1) * mixed.index_select(0, neighbor)
+                    + injection[index].unsqueeze(-1) * basis
                 )
-                updated.append(
-                    state.scatter_add(0, center[:, None, None].expand_as(message), message)
-                )
+                updated.append(state.index_add(0, center, message))
         else:
             scalar = self._empty_scalar_message(hidden)
             updated = states

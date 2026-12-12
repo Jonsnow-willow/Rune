@@ -442,6 +442,12 @@ class DescriptorState:
     angular: AngularState
 
 
+def pair_coefficients(table, types, center, neighbor):
+    """Select directed type pairs as rows for a single-axis backward reduction."""
+    pairs = types[center] * table.shape[1] + types[neighbor]
+    return table.flatten(0, 1).index_select(0, pairs)
+
+
 class RadialDescriptor(nn.Module):
     def __init__(self, n_types, n_desc, k_max, r_c):
         super().__init__()
@@ -854,7 +860,7 @@ class Descriptor(nn.Module):
             dij_rad, self.radial.r_c, self.radial.k_max
         )
         if pi_rad.numel():
-            c_rad = self.radial.c_table[types[pi_rad], types[pj_rad]]
+            c_rad = pair_coefficients(self.radial.c_table, types, pi_rad, pj_rad)
             pair_radial = torch.einsum("pnk,pk->pn", c_rad, fk_rad)
             q_radial = positions.new_zeros((n_atoms, self.radial.n_desc))
             q_radial.scatter_add_(
@@ -872,7 +878,7 @@ class Descriptor(nn.Module):
         )
         num_lm = self.angular.L_max * (self.angular.L_max + 2)
         if pi_ang.numel():
-            c_ang = self.angular.c_table[types[pi_ang], types[pj_ang]]
+            c_ang = pair_coefficients(self.angular.c_table, types, pi_ang, pj_ang)
             gn_ang = torch.einsum("pnk,pk->pn", c_ang, fk_ang)
             unit = rij_ang * inv_ang.unsqueeze(-1)
             blm = self.angular._compute_basis(unit, None)[:, :num_lm]
