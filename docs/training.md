@@ -108,6 +108,15 @@ objects and indices without copying XYZ files. `frame_stride` and
 dataset remains a single unrepeated file. This example explains the sampling
 mechanism; select source proportions for your own training objective.
 
+## Training acceleration
+
+Set `acceleration = "auto"` under `[runtime]` to select training kernels,
+batch balancing and graph buckets for the current run. Use `"off"` for a
+reference run. The [automatic training policy](configuration.md#automatic-training-acceleration)
+describes the preflight checks and individual overrides. Compare total time
+including startup and validation as well as warmed training steps. Inspect
+`logs/acceleration.json` to check the actual decisions after starting or resuming.
+
 ## Distributed execution
 
 Use `torchrun` to launch one process per GPU:

@@ -59,6 +59,7 @@ _SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
     "finetune": {"checkpoint": None},
     "runtime": {
         "device": "auto",
+        "acceleration": None,
         "seed": 42,
         "save_every": 1,
         "keep_every": 0,
@@ -125,6 +126,16 @@ def load_config(path: str | Path = ".") -> dict[str, Any]:
             raise ValueError(f"Unknown [{name}] key(s): {', '.join(unknown)}")
         config[name] = {**copy.deepcopy(defaults), **dict(section)}
 
+    # In auto mode a missing switch delegates the decision to the planner.
+    # Preserve explicit false and [] without storing private keys in checkpoints.
+    if config["runtime"]["acceleration"] == "auto":
+        for section, keys in (
+            ("data", ("balance_batches", "mmap_xyz")),
+            ("runtime", ("cuda_graph_buckets", "triton_descriptors", "triton_messages")),
+        ):
+            for key in keys:
+                if key not in raw.get(section, {}):
+                    del config[section][key]
     _check_config(config)
     return config
 
@@ -252,13 +263,13 @@ def _check_config(config: Mapping[str, Any]) -> None:
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise ValueError(f"{label} must be a path or omitted.")
     _check_positive_int(data, "batch_size")
-    if type(data["balance_batches"]) is not bool:
+    if type(data.get("balance_batches", False)) is not bool:
         raise ValueError("data.balance_batches must be true or false.")
     _check_nonnegative_int(data, "num_workers")
     _check_positive_int(data, "frame_stride")
     if data["data_format"] not in {"auto", "eager", "lazy_xyz"}:
         raise ValueError("data.data_format must be auto, eager, or lazy_xyz.")
-    if type(data["mmap_xyz"]) is not bool:
+    if type(data.get("mmap_xyz", False)) is not bool:
         raise ValueError("data.mmap_xyz must be true or false.")
     for name in ("pin_memory", "persistent_workers"):
         if data[name] not in {True, False, "auto"}:
@@ -287,10 +298,14 @@ def _check_config(config: Mapping[str, Any]) -> None:
     _check_positive_int(runtime, "gradient_accumulation_steps")
     _check_positive_int(runtime, "cuda_graph_max_buckets")
     _check_positive_int(runtime, "cuda_graph_sample_size")
-    for key in ("triton_messages", "triton_descriptors", "ddp_graph_overlap"):
-        if type(runtime[key]) is not bool:
+    mode = runtime.get("acceleration")
+    if mode not in (None, "auto", "off"):
+        raise ValueError('runtime.acceleration must be "auto", "off" or omitted.')
+    switches = ("triton_messages", "triton_descriptors", "ddp_graph_overlap")
+    for key in switches:
+        if type(runtime.get(key, False)) is not bool:
             raise ValueError(f"runtime.{key} must be true or false.")
-    buckets = runtime["cuda_graph_buckets"]
+    buckets = runtime.get("cuda_graph_buckets", [])
     if buckets != "auto" and (
         not isinstance(buckets, list)
         or any(
@@ -304,6 +319,11 @@ def _check_config(config: Mapping[str, Any]) -> None:
             'runtime.cuda_graph_buckets must be "auto" or a list of positive integer '
             "triples [atoms, radial_edges, angular_edges]."
         )
+    if mode == "off" and (
+        buckets or any(runtime.get(k) for k in switches)
+        or data.get("balance_batches") or data.get("mmap_xyz")
+    ):
+        raise ValueError('runtime.acceleration = "off" conflicts with enabled accelerators.')
     _check_nonnegative_int(runtime, "save_every")
     _check_nonnegative_int(runtime, "keep_every")
     _check_nonnegative_int(runtime, "export_every")

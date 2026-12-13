@@ -8,12 +8,14 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
+from ..datasets.buckets import unpack_graph_batch
 from ..datasets.data import build_dataloaders, get_dataset_path
 from ..runtime.distributed import DistributedContext, unwrap_model
 from ..runtime.checkpoint import Checkpoint, create_output_dirs
 from ..runtime.logging import MetricsLogger
 from ..runtime.random import seed_all
-from .cuda_graph import CudaGraphCache, DistributedGraphModule, training_buckets
+from .acceleration import AccelerationPlan
+from .cuda_graph import CudaGraphCache, DistributedGraphModule
 from .graph_overlap import OverlapGraphCache
 from .utilis import independent_virial_components, normalized_loss
 
@@ -57,6 +59,8 @@ class GradientTrainer:
         export_model=None,
     ):
         self.path = Path(path)
+        # Keep the caller's requested settings separate from this run's decisions.
+        config = dict(config, data=dict(config["data"]), runtime=dict(config["runtime"]))
         self.config = config
         runtime = config["runtime"]
         if (not runtime["resume"] or runtime["resume_model_only"]) and any(
@@ -80,20 +84,45 @@ class GradientTrainer:
         self.context.barrier()
 
         model.to(self.device)
-        for target in ("messages", "descriptors"):
-            if runtime.get(f"triton_{target}", False):
-                enable = getattr(model, f"enable_triton_{target}", None)
-                active = callable(enable) and enable()
-                if self.context.is_main_process:
-                    print(
-                        f"Triton {target} enabled."
-                        if active
-                        else f"Triton {target} unavailable for this device or model. Using PyTorch."
-                    )
-        # Checkpoint and evaluate the underlying model, without training-only
-        # wrappers or extra state_dict prefixes.
+        # Restore weights and optimizer before probing kernels or deciding
+        # whether remaining work justifies calibration. DDP wraps the same
+        # parameters, and checkpoints never include the training wrapper.
         self.model = model
-        buckets = training_buckets(runtime, self.context, plugin_identity)
+        self.optimizer = _build_optimizer(self.model, config["optimizer"])
+        self.scheduler = _build_scheduler(
+            self.optimizer, config["optimizer"], config["scheduler"]
+        )
+        self.checkpoints = Checkpoint(
+            self.path,
+            config,
+            plugin_identity=plugin_identity,
+            model_params=model_params,
+            create_dirs=self.context.is_main_process,
+        )
+        self.metrics_logger = (
+            MetricsLogger(self.path / "logs" / "metrics.csv")
+            if self.context.is_main_process
+            else None
+        )
+        self.current_epoch = 0
+        self.best_metric = float("inf")
+        self.q_scaler_initialized = False
+
+        if config["runtime"]["resume"]:
+            self._resume(config["runtime"]["resume"])
+
+        self.acceleration = AccelerationPlan(model, plugin_identity, self.current_epoch)
+        self.train_loader, self.test_loader = build_dataloaders(
+            self.path, config, model_params, context=self.context, acceleration=self.acceleration
+        )
+        if self.current_epoch and runtime.get("acceleration") is not None:
+            # A continuous run reuses its workers. Recreating them on resume
+            # draws an extra base seed per loader from the restored CPU RNG.
+            # Isolate only those draws. The existing sampler keeps its RNG.
+            for offset, loader in enumerate((self.train_loader, self.test_loader)):
+                if loader is not None and loader.persistent_workers:
+                    loader.generator = torch.Generator().manual_seed(runtime["seed"] + offset)
+        buckets = self.acceleration.buckets
         self.graphs = None
         training_module = model
         if buckets:
@@ -121,37 +150,9 @@ class GradientTrainer:
         self.train_model = self.context.wrap_model(
             training_module, ddp_options=ddp_options
         )
-        self.train_loader, self.test_loader = build_dataloaders(
-            self.path, config, model_params, context=self.context, graph_buckets=buckets
+        self.acceleration.record(
+            self.path, self.train_loader, self.context, isinstance(self.graphs, OverlapGraphCache)
         )
-        if self.graphs is not None and self.train_loader.pin_memory:
-            # A DataLoader pinning thread can allocate CUDA host memory while
-            # the training thread is capturing a new bucket. Stage graph inputs
-            # on the capturing thread instead, before entering capture.
-            self.train_loader.pin_memory = False
-            self.graphs.pin_inputs = True
-        self.optimizer = _build_optimizer(self.model, config["optimizer"])
-        self.scheduler = _build_scheduler(
-            self.optimizer, config["optimizer"], config["scheduler"]
-        )
-        self.checkpoints = Checkpoint(
-            self.path,
-            config,
-            plugin_identity=plugin_identity,
-            model_params=model_params,
-            create_dirs=self.context.is_main_process,
-        )
-        self.metrics_logger = (
-            MetricsLogger(self.path / "logs" / "metrics.csv")
-            if self.context.is_main_process
-            else None
-        )
-        self.current_epoch = 0
-        self.best_metric = float("inf")
-        self.q_scaler_initialized = False
-
-        if config["runtime"]["resume"]:
-            self._resume(config["runtime"]["resume"])
 
     def fit(self) -> nn.Module:
         if self.config["optimizer"]["name"] != "adamw":
@@ -349,6 +350,13 @@ class GradientTrainer:
             count_start = time.perf_counter()
             # All ranks participate, even if only one needs an eager fallback.
             packed = self.graphs is not None and "graph_bucket" in window_batches[0]
+            if packed:
+                bucket = tuple(window_batches[0]["graph_bucket"])
+                if bucket not in self.graphs.steps and not self.acceleration.can_capture(
+                    bucket, self.device
+                ):
+                    window_batches[0] = unpack_graph_batch(window_batches[0])
+                    packed = False
             if self.context.is_distributed or not packed:
                 normalization_counts = self._global_loss_counts(window_batches)
             compute_seconds += time.perf_counter() - count_start
@@ -414,6 +422,10 @@ class GradientTrainer:
             torch.cuda.current_stream(self.device).synchronize()
             compute_seconds += time.perf_counter() - wait_start
             self._log_graph_usage(replays, batches)
+        else:
+            self.acceleration.record_epoch(
+                self.current_epoch, 0, batches * self.context.world_size, 0
+            )
         return self._finalize_metrics(
             loss_sums=loss_sums,
             loss_counts=loss_counts,
@@ -432,6 +444,7 @@ class GradientTrainer:
             replays, batches, cached = totals.tolist()
             suffix = " (ranks combined)"
         if self.context.is_main_process:
+            self.acceleration.record_epoch(self.current_epoch, replays, batches, cached)
             print(
                 f"CUDA Graphs: {replays}/{batches} replays, "
                 f"{batches - replays} eager, {cached} cached{suffix}"

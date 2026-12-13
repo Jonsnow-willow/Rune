@@ -23,9 +23,8 @@ def build_dataloaders(
     context: DistributedContext | None = None,
     *,
     graph_buckets=(),
+    acceleration=None,
 ):
-    options = get_dataloader_options(config, context)
-
     train_dataset = build_dataset(
         path,
         config,
@@ -33,8 +32,21 @@ def build_dataloaders(
         split="train",
         context=context,
     )
+    sources = (
+        train_dataset.datasets
+        if isinstance(train_dataset, ConcatDataset)
+        else [train_dataset]
+    )
+    if acceleration is not None:
+        # Calibration must simulate the same sampling policy as training.
+        graph_buckets = acceleration.configure_data(train_dataset, config, context)
+        for source in sources:
+            if isinstance(source, LazyDataset):
+                # A probe may have opened a reader. Workers must reopen it
+                # independently even if calibration uses a cached plan.
+                source.close()
+                source.mmap_xyz = config["data"].get("mmap_xyz", False)
     data = config["data"]
-    balance = data.get("balance_batches", False)
     if graph_buckets == "auto":
         graph_buckets = automatic_buckets(
             path,
@@ -44,23 +56,28 @@ def build_dataloaders(
             get_dataset_path(path, config, "train"),
             context,
         )
+    if acceleration is not None:
+        graph_buckets = acceleration.configure_buckets(
+            graph_buckets, model_params, context
+        )
+    options = get_dataloader_options(config, context)
+    train_options = options.copy()
     train_sampler = _build_sampler(
         train_dataset,
         context=context,
         split="train",
-        shuffle=config["data"]["shuffle"],
+        shuffle=data["shuffle"],
         seed=config["runtime"]["seed"],
-        balance_batch_size=data["batch_size"] if balance else None,
+        balance_batch_size=data["batch_size"] if data.get("balance_batches") else None,
     )
     train_collate = collate_fn
     if graph_buckets:
+        # Host allocations in a loader thread can invalidate CUDA capture.
+        train_options["pin_memory"] = False
+        if data["pin_memory"] is True and (context is None or context.is_main_process):
+            print("Ignoring data.pin_memory = true during CUDA Graph training.")
         # Calibration reads the ordinary dataset. Once a plan exists, avoid
         # building dense tables just to discard their padding in the worker.
-        sources = (
-            train_dataset.datasets
-            if isinstance(train_dataset, ConcatDataset)
-            else [train_dataset]
-        )
         if all(isinstance(source, LazyDataset) for source in sources):
             for source in sources:
                 source.compact_edges = True
@@ -68,16 +85,16 @@ def build_dataloaders(
             collate_graph_batch,
             buckets=graph_buckets,
             params=model_params,
-            batch_size=config["data"]["batch_size"],
+            batch_size=data["batch_size"],
             loss=config["loss"],
         )
     train_loader = DataLoader(
         train_dataset,
-        batch_size=config["data"]["batch_size"],
-        shuffle=config["data"]["shuffle"] if train_sampler is None else False,
+        batch_size=data["batch_size"],
+        shuffle=data["shuffle"] if train_sampler is None else False,
         sampler=train_sampler,
         collate_fn=train_collate,
-        **options,
+        **train_options,
     )
 
     test_loader = None

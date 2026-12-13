@@ -114,3 +114,21 @@ def pack_graph_batch(
         packed[f"{kind}_offsets"] = shifts
 
     return (atom_cap, radial_cap, angular_cap), packed
+
+
+def unpack_graph_batch(packed: dict) -> dict:
+    """Drop the disconnected padding if a planned capture is no longer safe."""
+    batch = dict(packed)
+    n = batch.pop("num_real_atoms")
+    for key in ("graph_bucket", "valid_atoms", "structure_ids"):
+        batch.pop(key)
+    batch["n_atoms_per_structure"] = packed["n_atoms_per_structure"][:-1]
+    for key in ("types", "positions", "forces"):
+        if key in batch:
+            batch[key] = batch[key][:n]
+    for kind in ("radial", "angular"):
+        edges = packed[f"{kind}_edges"]
+        real = edges[0] < n
+        batch[f"{kind}_edges"] = edges[:, real]
+        batch[f"{kind}_offsets"] = packed[f"{kind}_offsets"][real]
+    return batch

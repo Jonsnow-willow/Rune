@@ -161,6 +161,26 @@ save_every = {save_every}
             with self.subTest(key=key):
                 self.assert_state_equal(uninterrupted[key], resumed[key])
 
+    def test_shuffled_resume_with_persistent_train_and_test_workers(self):
+        for mode in ("auto", "off"):
+            with self.subTest(mode=mode):
+                original = self.make_run(mode, epochs=3, keep_every=1)
+                resumed = self.make_run(mode + "_resume", epochs=3, keep_every=1)
+                for path in (original, resumed):
+                    cfg = path / "rune.toml"
+                    text = cfg.read_text().replace(
+                        "[data]",
+                        '[data]\nnum_workers = 1\nshuffle = true\ntest_file = "train.xyz"',
+                    )
+                    cfg.write_text(text + f'acceleration = "{mode}"\n')
+                self.train(original)
+                self.train(resumed, "--resume", str(original / "checkpoints/epoch-0001.pt"))
+                a, b = [
+                    read_checkpoint(path / "checkpoints/last.pt") for path in (original, resumed)
+                ]
+                for key in ("model_state_dict", "optimizer_state_dict", "rng_state"):
+                    self.assert_state_equal(a[key], b[key])
+
     def test_rewinding_does_not_overwrite_history_or_rolling_checkpoints(self):
         path = self.make_run("rewind", epochs=3, keep_every=2)
         self.train(path)
@@ -174,6 +194,8 @@ save_every = {save_every}
 
     def test_completed_resume_keeps_checkpoint_metrics_and_artifacts(self):
         path = self.make_run("completed", epochs=2)
+        with (path / "rune.toml").open("a") as config:
+            config.write('acceleration = "auto"\n')
         self.train(path)
         before = {
             file: file.read_bytes()

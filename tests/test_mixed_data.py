@@ -6,12 +6,13 @@ import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from torch.utils.data import ConcatDataset
 from torch.utils.data.distributed import DistributedSampler
 
+from rune.datasets.balanced import BalancedDistributedSampler
 from rune.datasets.data import build_dataloaders, build_dataset, get_dataset_path
 from rune.datasets.dataset import StructureDataset
 from rune.datasets.lazy_xyz import LazyDataset
@@ -82,6 +83,69 @@ class MixedDataTests(unittest.TestCase):
             torch.testing.assert_close(clone[0], ordinary[0], atol=0, rtol=0)
         clone.close()
         self.assertIsNone(clone._file)
+
+    def test_graph_training_disables_only_train_pinning(self):
+        context = DistributedContext(0, 0, 1, "nccl", torch.device("cuda"))
+        for pin in (True, "auto", False):
+            with self.subTest(pin=pin), patch("builtins.print") as report:
+                config = self.config(pin_memory=pin, test_file="first/train.xyz")
+                train, test = build_dataloaders(
+                    self.path, config, self.params, context, graph_buckets=[(8, 16, 16)]
+                )
+                self.assertFalse(train.pin_memory)
+                self.assertEqual(test.pin_memory, pin is not False)
+                self.assertEqual(config["data"]["pin_memory"], pin)
+                self.assertEqual("pin_memory" in str(report.call_args_list), pin is True)
+
+    def test_auto_empty_calibration_keeps_ordinary_loader(self):
+        # All frames have one isolated atom and no edges.
+        config = self.config(pin_memory="auto")
+        config["runtime"].update(cuda_graph_max_buckets=2, cuda_graph_sample_size=6)
+        context = DistributedContext(0, 0, 1, "nccl", torch.device("cuda"))
+        plan = Mock()
+        plan.configure_data.return_value = "auto"
+        plan.configure_buckets.return_value = ()
+        train, _ = build_dataloaders(
+            self.path, config, self.params, context, acceleration=plan
+        )
+        plan.configure_buckets.assert_called_once_with((), self.params, context)
+        self.assertTrue(train.pin_memory)
+        self.assertFalse(any(ds.compact_edges for ds in train.dataset.datasets))
+
+    def test_resolve_data_before_calibration_and_budget_before_loader(self):
+        config = self.config(pin_memory=True, train_repeats=[1, 2])
+        context = DistributedContext(0, 0, 2, "nccl", torch.device("cuda"))
+        candidates = ((8, 16, 16), (12, 32, 32))
+
+        def configure(dataset, config, context):
+            dataset[0]  # Open a normal reader as part of a preflight probe.
+            config["data"].update(balance_batches=True, mmap_xyz=True)
+            return "auto"
+
+        def calibrate(path, config, params, dataset, files, context):
+            self.assertTrue(config["data"]["balance_batches"])
+            for source in dataset.datasets:
+                self.assertTrue(source.mmap_xyz)
+                self.assertIsNone(source._file)
+                self.assertFalse(source.compact_edges)
+            return candidates
+
+        plan = Mock()
+        plan.configure_data.side_effect = configure
+        with patch("rune.datasets.data.automatic_buckets", side_effect=calibrate):
+            for selected in ((), candidates[:1]):
+                config["data"].update(balance_batches=False, mmap_xyz=False)
+                plan.configure_buckets.return_value = selected
+                train, _ = build_dataloaders(
+                    self.path, config, self.params, context, acceleration=plan
+                )
+                plan.configure_buckets.assert_called_with(candidates, self.params, context)
+                self.assertIsInstance(train.sampler, BalancedDistributedSampler)
+                self.assertEqual(train.pin_memory, not selected)
+                for source in train.dataset.datasets:
+                    self.assertEqual(source.compact_edges, bool(selected))
+                if selected:
+                    self.assertEqual(train.collate_fn.keywords["buckets"], selected)
 
     @staticmethod
     def energies(dataset):

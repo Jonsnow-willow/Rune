@@ -107,6 +107,7 @@ handled by the training workflow. Omitted settings use the listed defaults.
 | `runtime` checkpoints | `save_every = 1`, `keep_every = 0`, `export_every = 0`; optional `resume` path |
 | `runtime` initialization | `resume_model_only = false`, `resume_reset_best = false`, `compute_descriptor_scaler_once = true`, optional `descriptor_scaler_max_batches` |
 | `runtime` logging | `progress_log_interval = 0` |
+| `runtime` acceleration | optional `acceleration = "auto"` or `"off"`. Omission keeps the individual settings below. |
 | `runtime` CUDA Graphs | `cuda_graph_buckets = []` (off) |
 | `runtime` CUDA message fusion | `triton_messages = false` |
 | `runtime` descriptor fusion and distributed graph overlap | `triton_descriptors = false`, `ddp_graph_overlap = false` |
@@ -114,6 +115,59 @@ handled by the training workflow. Omitted settings use the listed defaults.
 `train_file` may be a list. `train_repeats` supplies one positive integer per
 training source; omission means one copy of each. The test dataset is a single
 file and is not repeated. See [mixed data](training.md#mixed-training-data).
+
+### Automatic training acceleration
+
+Add one setting to the existing runtime section for training or fine-tuning.
+
+```toml
+[runtime]
+acceleration = "auto"
+```
+
+Use `"off"` for a reference run with ordinary PyTorch execution and the
+standard sampler. It keeps the shared CPU neighbor builder and loader defaults.
+Combining `"off"` with an enabled optional accelerator is a configuration error.
+Leaving `acceleration` out preserves the previous individual controls.
+
+With `"auto"`, explicit options take precedence over the startup heuristics.
+For example, `triton_messages = false` disables message fusion alone and
+`cuda_graph_buckets = []` disables capture. Explicit requests remain subject to
+device, model and memory checks. Use the same configuration on every rank.
+
+* The trainer estimates full batches per rank from the actual dataset,
+  world size and remaining epochs. To amortize startup, it initially budgets
+  32 such batches per requested bucket for local models and 64 for models
+  with message layers. Below that budget automatic capture and JIT compilation
+  stay off. These are heuristics. Benchmark short runs with the intended cache.
+* On NVIDIA CUDA with deterministic mode off, the Möbius plugin selects
+  available kernels from the model's actual layers, widths and precision.
+  The trainer probes a small forward and backward pass before updates,
+  including mixed derivatives for enabled force and virial losses. A recognized
+  compiler failure disables the affected family. Unsupported devices or
+  missing Triton can still use ordinary PyTorch. New shapes may trigger
+  further compilation. Capture errors, device faults and nonfinite results
+  during preflight propagate to the caller.
+* Distributed runs with atom counts and more than one structure per rank
+  balance global batches before calibration. Native DDP remains the default.
+  Explicit `ddp_graph_overlap = true` retains the optional split reducer.
+  Gradient accumulation disables capture independently of message fusion.
+* A shape-based estimate accounts for private graph pools, force workspaces
+  and gradients. The planner uses the smallest rank budget, at most half of
+  free device memory with at least 1 GiB left free. It drops buckets that
+  do not fit and rechecks available memory before each first capture.
+  A declined batch is unpacked and trained eagerly, without dummy atoms.
+  This estimate cannot guarantee protection from out-of-memory errors.
+* Automatic mapping is conservative. All training sources must be shuffled
+  lazy XYZ files at least `lazy_threshold_mb` in size on read-only mounts.
+  For immutable files on writable storage, explicitly set `data.mmap_xyz = true`
+  after checking the filesystem. Worker counts stay under user control.
+
+Inspect `logs/acceleration.json` for the plan, fallback reasons, selected
+buckets and the latest epoch's replay counts. A full resume recomputes the
+plan for the remaining work and current hardware. It may reuse matching
+calibration data. Captured graphs are rebuilt. No model weights, training
+precision, batch size or loss settings are changed by the policy.
 
 ### CUDA Graphs on one or more GPUs
 
@@ -175,7 +229,7 @@ Overflow, an empty edge set, a short final batch, no energy labels or missing
 labels for a requested derivative select the ordinary training path for that
 batch. Partial energy and virial masks are supported. CPU, other plugins,
 and gradient accumulation use ordinary training throughout.
-Remove the setting or use an empty list to disable capture.
+Use an empty list to disable capture even with automatic acceleration.
 
 When all training sources use `lazy_xyz`, the graph loader builds compact
 edge lists after calibration. It preserves periodic image order and checks
@@ -190,12 +244,10 @@ and labels, and uses buffered reads if mapping fails. Leave files in place
 and unchanged until all workers exit. Benchmark the option on the target
 filesystem, since page caching and remote storage affect its performance.
 
-With graph training and `data.pin_memory = "auto"` or `true`, the training
-thread pins graph inputs before the copy. This prevents a loader thread
-from allocating pinned memory during capture. At most two input transfers
-are queued at once. Eager fallback and scaler initialization use ordinary
-host memory. Set `pin_memory = false` to skip staging. The logged compute
-time includes input staging and any wait for previous transfers.
+When at least one graph bucket is selected, the training loader uses ordinary
+host memory throughout. This avoids background pinned allocations during
+capture. RUNE logs a notice if `data.pin_memory = true` was requested.
+Training without buckets and the validation loader retain their pinning policy.
 
 For [distributed training](training.md#distributed-execution), size buckets
 for **one rank's batch**. Each rank can replay a different shape or run an
@@ -232,8 +284,9 @@ The kernels implement the mixed second derivatives used by force and
 virial losses. They use atomic accumulation, so small floating-point
 differences between runs are expected. CPU training, unavailable Triton,
 deterministic mode at setup, and unsupported models retain PyTorch.
-The trainer prints whether fusion is active. A compilation error after
-activation is reported to the user. Set the option to false to disable it.
+The trainer reports which paths are active. The individual switches used
+without `acceleration = "auto"` retain their original compilation behavior.
+Set the option to false to disable it.
 Fusion adds no learned parameters or checkpoint keys. Exported evaluators
 continue to use their own implementation.
 
