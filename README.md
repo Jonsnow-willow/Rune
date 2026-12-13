@@ -84,8 +84,7 @@ the run layout and checkpoint path.
 
 ## Deploy in GPUMD
 
-All four Möbius architectures use the same `mobius.txt` format and GPUMD
-executable. Export a [published model](models/README.md) or a training checkpoint.
+Export a trained model or checkpoint to `mobius.txt`.
 
 ```python
 from rune.potential.plugin import load_model, export_model
@@ -94,9 +93,8 @@ model = load_model("models/mobius-earth/model.pt", device="cpu")
 export_model(model, "runs/gpumd/mobius.txt")
 ```
 
-Install the adapter in a clean GPUMD checkout, build it for your GPU and
-set `potential mobius.txt` in `run.in`. The [deployment guide](docs/deployment.md)
-covers the FP64 CUDA build and the checks for Earth, Mars and Moon.
+Use `potential mobius.txt` in `run.in`. See the [deployment guide](docs/deployment.md)
+for GPUMD setup and examples.
 
 ## Authors:
 
