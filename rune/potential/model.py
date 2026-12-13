@@ -271,13 +271,15 @@ class Mobius(nn.Module):
         active = False
         for block in self.message_blocks:
             block.fuse_scalar = block.group_width == 32
-            block.fuse_angular = (
-                isinstance(block, AngularStateMessageBlock)
-                and block.angular_channels == 32
-                and block.l_max <= 4
+            block.fuse_angular = block.angular_channels == 32 and (
+                isinstance(block, MessageBlock) or block.l_max <= 4
             )
             active |= block.fuse_scalar or block.fuse_angular
         self.descriptor.angular.compact_messages = active
+        if active and not self.uses_angular_state:
+            for layer in self.modules():
+                if isinstance(layer, RMSNorm) and layer.dimension in (64, 128, 256):
+                    layer.fused = True
         return active
 
     def encode(

@@ -7,16 +7,16 @@ parameters.
 
 import torch
 
-from .descriptor import pair_coefficients
+from .descriptor import pair_coefficients, project_pairs
 
 
-def _type_contraction(pair, types, coefficients):
+def _type_contraction(pair, types, coefficients, *, fused):
     if pair.center.numel() == 0:
         return pair.basis_derivative.new_zeros((0, coefficients.shape[2]))
     rows = pair.coefficients
     if rows is None:
         rows = pair_coefficients(coefficients, types, pair.center, pair.neighbor)
-    return torch.einsum("pnk,pk->pn", rows, pair.basis_derivative)
+    return project_pairs(rows, pair.basis_derivative, fused=fused)
 
 
 def _extra_gradient(moments, coefficients, output, left, right):
@@ -197,7 +197,10 @@ def contract_forces(
     virial = energy_gradient.new_zeros((n_atoms, 9)) if compute_virial else None
 
     radial = state.radial
-    radial_derivative = _type_contraction(radial, state.types, descriptor.radial.c_table)
+    fused = descriptor.angular.can_fuse(energy_gradient)
+    radial_derivative = _type_contraction(
+        radial, state.types, descriptor.radial.c_table, fused=fused
+    )
     if radial.center.numel():
         radial_scalar = (
             energy_gradient[radial.center, : descriptor.radial.n_desc]
@@ -220,6 +223,7 @@ def contract_forces(
             angular,
             state.types,
             descriptor.angular.c_table,
+            fused=fused,
         )
         radial_basis_gradient = (
             angular_radial_derivative.unsqueeze(-1)

@@ -54,6 +54,16 @@ def build_dataloaders(
     )
     train_collate = collate_fn
     if graph_buckets:
+        # Calibration reads the ordinary dataset. Once a plan exists, avoid
+        # building dense tables just to discard their padding in the worker.
+        sources = (
+            train_dataset.datasets
+            if isinstance(train_dataset, ConcatDataset)
+            else [train_dataset]
+        )
+        if all(isinstance(source, LazyDataset) for source in sources):
+            for source in sources:
+                source.compact_edges = True
         train_collate = partial(
             collate_graph_batch,
             buckets=graph_buckets,
@@ -232,6 +242,7 @@ def _build_lazy_dataset(
         "model_params": model_params,
         "index_path": index_path,
         "cache_index": config["data"]["cache_index"],
+        "mmap_xyz": split == "train" and config["data"].get("mmap_xyz", False),
         "frame_stride": config["data"]["frame_stride"],
         "max_frames": max_frames,
         "require_forces": config["loss"]["forces"] != 0.0,

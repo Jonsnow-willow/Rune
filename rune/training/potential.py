@@ -124,6 +124,12 @@ class GradientTrainer:
         self.train_loader, self.test_loader = build_dataloaders(
             self.path, config, model_params, context=self.context, graph_buckets=buckets
         )
+        if self.graphs is not None and self.train_loader.pin_memory:
+            # A DataLoader pinning thread can allocate CUDA host memory while
+            # the training thread is capturing a new bucket. Stage graph inputs
+            # on the capturing thread instead, before entering capture.
+            self.train_loader.pin_memory = False
+            self.graphs.pin_inputs = True
         self.optimizer = _build_optimizer(self.model, config["optimizer"])
         self.scheduler = _build_scheduler(
             self.optimizer, config["optimizer"], config["scheduler"]

@@ -100,7 +100,7 @@ handled by the training workflow. Omitted settings use the listed defaults.
 | `data` | `train_file = "train.xyz"`, optional `test_file`, `batch_size = 5`, `num_workers = 0`, `shuffle = true` |
 | `data` loading | `data_format = "auto"` (`eager` and `lazy_xyz` also supported), `lazy_threshold_mb = 512`, `frame_stride = 1`, optional `max_train_frames` / `max_test_frames` |
 | `data` workers | `pin_memory = "auto"`, `persistent_workers = "auto"`, `prefetch_factor = 2` |
-| `data` indexing | `index_dir = ".rune_index"`, `cache_index = true` |
+| `data` indexing | `index_dir = ".rune_index"`, `cache_index = true`, `mmap_xyz = false` |
 | `optimizer` | AdamW: `epochs = 500`, `learning_rate = 0.001`, `weight_decay = 0.0001`, `beta1 = 0.9`, `beta2 = 0.999`, `eps = 1e-8` |
 | `loss` | `energy = 1.0`, `forces = 1.0`, `virial = 0.1` |
 | `runtime` | `device = "auto"`, `seed = 42`, `gradient_accumulation_steps = 1`, optional `gradient_clip_norm` |
@@ -177,6 +177,26 @@ batch. Partial energy and virial masks are supported. CPU, other plugins,
 and gradient accumulation use ordinary training throughout.
 Remove the setting or use an empty list to disable capture.
 
+When all training sources use `lazy_xyz`, the graph loader builds compact
+edge lists after calibration. It preserves periodic image order and checks
+both per-atom neighbor limits. Batches that do not fit a bucket use the
+unpadded lists in eager mode.
+
+For shuffled training on large, immutable XYZ files, set
+`data.mmap_xyz = true` to open each training file as a read-only mapping
+in the worker. On supported systems RUNE requests random access to limit
+unnecessary read-ahead. It keeps the same byte offsets, parsing, sampling
+and labels, and uses buffered reads if mapping fails. Leave files in place
+and unchanged until all workers exit. Benchmark the option on the target
+filesystem, since page caching and remote storage affect its performance.
+
+With graph training and `data.pin_memory = "auto"` or `true`, the training
+thread pins graph inputs before the copy. This prevents a loader thread
+from allocating pinned memory during capture. At most two input transfers
+are queued at once. Eager fallback and scaler initialization use ordinary
+host memory. Set `pin_memory = false` to skip staging. The logged compute
+time includes input staging and any wait for previous transfers.
+
 For [distributed training](training.md#distributed-execution), size buckets
 for **one rank's batch**. Each rank can replay a different shape or run an
 eager step independently. Global loss counts and DDP gradient reduction run
@@ -195,11 +215,18 @@ The base package does not require Triton.
 
 Möbius supports these kernels on NVIDIA compute capability 8.0 or later
 in float32 and float64. Scalar fusion requires 32 hidden channels per
-message group. Angular fusion requires 32 angular channels and orders
-1 through 4. The two checks are independent. With either path active,
+message group. Moon fuses the transient Cartesian vector aggregation
+when `angular_channels = 32`. Titan uses 32 channels for angular states
+of orders 1 through 4. Width checks for scalar and vector messages are
+independent. With either path active,
 the model also batches angular polynomial evaluations and fuses message
 Chebyshev bases of size up to 32. Other widths keep the corresponding
 PyTorch operation.
+
+For SiLU edge networks with scalar fusion, training also combines the
+operations in the second derivative of the activation. Moon training
+shares one projection for the scalar and 32-channel vector gates and
+fuses RMS normalization at widths 64, 128 and 256.
 
 The kernels implement the mixed second derivatives used by force and
 virial losses. They use atomic accumulation, so small floating-point
@@ -229,6 +256,7 @@ ddp_graph_overlap = true
 
 The descriptor option has the same device and precision requirements as
 message fusion. It reuses type-pair coefficients for energies and forces,
+computes their fixed-geometry gradients as per-edge outer products,
 evaluates fixed-geometry Chebyshev bases up to size 32, and specializes
 the standard fourth-order real harmonics and their derivatives. With
 222, 1111 and 112 active together at order four, it also fuses their

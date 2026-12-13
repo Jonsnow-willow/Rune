@@ -7,6 +7,7 @@ from .neighbor import build_neighbor_list
 
 def collate_fn(batch):
     atom_offset = 0
+    compact = "radial_edges" in batch[0]
     types_list = []
     positions_list = []
     radial_neighbors_list = []
@@ -27,15 +28,20 @@ def collate_fn(batch):
         positions_list.append(item["positions"])
         n_atoms_per_structure.append(item["n_atoms"])
 
-        nbs_rad = item["radial_neighbors"].clone()
-        valid_rad = nbs_rad != -1
-        nbs_rad[valid_rad] += atom_offset
+        if compact:
+            # Both endpoints are local to the structure. Unpadded edges are
+            # also valid inputs to the model on eager fallback batches.
+            nbs_rad = item["radial_edges"] + atom_offset
+            nbs_ang = item["angular_edges"] + atom_offset
+        else:
+            nbs_rad = item["radial_neighbors"].clone()
+            valid_rad = nbs_rad != -1
+            nbs_rad[valid_rad] += atom_offset
+            nbs_ang = item["angular_neighbors"].clone()
+            valid_ang = nbs_ang != -1
+            nbs_ang[valid_ang] += atom_offset
         radial_neighbors_list.append(nbs_rad)
         radial_offsets_list.append(item["radial_offsets"])
-
-        nbs_ang = item["angular_neighbors"].clone()
-        valid_ang = nbs_ang != -1
-        nbs_ang[valid_ang] += atom_offset
         angular_neighbors_list.append(nbs_ang)
         angular_offsets_list.append(item["angular_offsets"])
 
@@ -54,8 +60,9 @@ def collate_fn(batch):
 
     types = torch.cat(types_list, dim=0)
     positions = torch.cat(positions_list, dim=0)
-    radial_neighbors = torch.cat(radial_neighbors_list, dim=0)
-    angular_neighbors = torch.cat(angular_neighbors_list, dim=0)
+    index, axis = ("edges", 1) if compact else ("neighbors", 0)
+    radial_neighbors = torch.cat(radial_neighbors_list, dim=axis)
+    angular_neighbors = torch.cat(angular_neighbors_list, dim=axis)
     radial_offsets = torch.cat(radial_offsets_list, dim=0)
     angular_offsets = torch.cat(angular_offsets_list, dim=0)
 
@@ -64,10 +71,10 @@ def collate_fn(batch):
         "positions": positions,  # [N_atoms_total, 3]
         "n_atoms_per_structure": torch.tensor(n_atoms_per_structure, dtype=torch.long),
         "batch_size": len(batch),  # int
-        "radial_neighbors": radial_neighbors,  # [N_atoms_total, max_neighbors_radial]
-        "angular_neighbors": angular_neighbors,  # [N_atoms_total, max_neighbors_angular]
-        "radial_offsets": radial_offsets,  # [N_atoms_total, max_neighbors_radial, 3]
-        "angular_offsets": angular_offsets,  # [N_atoms_total, max_neighbors_angular, 3]
+        f"radial_{index}": radial_neighbors,
+        f"angular_{index}": angular_neighbors,
+        "radial_offsets": radial_offsets,
+        "angular_offsets": angular_offsets,
     }
 
     if any(is_energy):

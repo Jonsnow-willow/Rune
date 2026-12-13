@@ -15,12 +15,13 @@ from test_mobius_equivariant import _model
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class ASEGraphTests(unittest.TestCase):
-    def calculators(self, *, triton=False):
+    def calculators(self, *, triton=False, state_l_max=4):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         path = Path(directory.name) / "tiny.pt"
         model = _model(
             "cpu",
+            state_l_max=state_l_max,
             message_layers=1,
             zbl=[1.0, 2.0],
             hidden_dim=64,
@@ -52,8 +53,8 @@ class ASEGraphTests(unittest.TestCase):
                 graph.results[name], value, rtol=2e-9, atol=2e-10
             )
 
-    def check_trajectory(self, triton):
-        ref, graph = self.calculators(triton=triton)
+    def check_trajectory(self, triton, state_l_max=4):
+        ref, graph = self.calculators(triton=triton, state_l_max=state_l_max)
         atoms = Atoms(
             "FeCFe",
             positions=[[0, 0, 0], [4.36, 0, 0], [0.4, 1.2, 0.5]],
@@ -127,4 +128,6 @@ class ASEGraphTests(unittest.TestCase):
     def test_fused_replay(self):
         if torch.cuda.get_device_capability()[0] < 8 or torch.version.hip:
             self.skipTest("requires NVIDIA SM80 or newer")
-        self.check_trajectory(True)
+        for order in (0, 4):
+            with self.subTest(state_l_max=order):
+                self.check_trajectory(True, order)

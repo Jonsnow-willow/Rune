@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import mmap
+import pickle
 import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from torch.utils.data import ConcatDataset
@@ -60,6 +63,25 @@ class MixedDataTests(unittest.TestCase):
         }
         data.update(changes)
         return {"data": data, "loss": {"forces": 1.0}, "runtime": {"seed": 42}}
+
+    def test_mapped_training_uses_same_offsets_and_reopens_after_pickle(self):
+        train, _ = build_dataloaders(
+            self.path, self.config(mmap_xyz=True, frame_stride=2), self.params
+        )
+        source = train.dataset.datasets[0]
+        ordinary = LazyDataset(self.first, self.params, frame_stride=2)
+        self.addCleanup(source.close)
+        self.addCleanup(ordinary.close)
+        self.assertIsNone(source._file)
+        for i in (2, 0, 1, 2):
+            torch.testing.assert_close(source[i], ordinary[i], atol=0, rtol=0)
+        self.assertIsInstance(source._file, mmap.mmap)
+        clone = pickle.loads(pickle.dumps(source))
+        self.assertIsNone(clone._file)
+        with patch("rune.datasets.lazy_xyz.mmap.mmap", side_effect=OSError):
+            torch.testing.assert_close(clone[0], ordinary[0], atol=0, rtol=0)
+        clone.close()
+        self.assertIsNone(clone._file)
 
     @staticmethod
     def energies(dataset):

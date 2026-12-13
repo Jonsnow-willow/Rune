@@ -114,6 +114,8 @@ test_file = "../data.xyz"
 data_format = "lazy_xyz"
 batch_size = 2
 shuffle = false
+num_workers = {2 if buckets else 0}
+pin_memory = "auto"
 [optimizer]
 epochs = 1
 learning_rate = 0.0001

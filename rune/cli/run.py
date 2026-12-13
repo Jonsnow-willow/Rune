@@ -36,6 +36,7 @@ _SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "frame_stride": 1,
         "index_dir": ".rune_index",
         "cache_index": True,
+        "mmap_xyz": False,
     },
     "optimizer": {
         "name": "adamw",
@@ -257,6 +258,8 @@ def _check_config(config: Mapping[str, Any]) -> None:
     _check_positive_int(data, "frame_stride")
     if data["data_format"] not in {"auto", "eager", "lazy_xyz"}:
         raise ValueError("data.data_format must be auto, eager, or lazy_xyz.")
+    if type(data["mmap_xyz"]) is not bool:
+        raise ValueError("data.mmap_xyz must be true or false.")
     for name in ("pin_memory", "persistent_workers"):
         if data[name] not in {True, False, "auto"}:
             raise ValueError(f'data.{name} must be true, false, or "auto".')

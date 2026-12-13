@@ -95,7 +95,16 @@ class _ScalarMessageBlock(nn.Module):
             )
         pair_index = types[center] * self.n_elements + types[neighbor]
         pair_features = self.pair_embedding(pair_index)
-        edge_hidden = self.edge_mlp(torch.cat((radial_basis, pair_features), dim=-1))
+        features = torch.cat((radial_basis, pair_features), dim=-1)
+        if (
+            self.training and self.fuse_scalar and self._can_fuse(features)
+            and isinstance(self.edge_mlp[1], nn.SiLU)
+        ):
+            from ._triton_silu import edge_silu
+
+            edge_hidden = edge_silu(self.edge_mlp[0](features))
+        else:
+            edge_hidden = self.edge_mlp(features)
         return edge_hidden, cutoff
 
     def _scalar_message(
@@ -103,10 +112,8 @@ class _ScalarMessageBlock(nn.Module):
         normalized: torch.Tensor,
         center: torch.Tensor,
         neighbor: torch.Tensor,
-        edge_hidden: torch.Tensor,
-        cutoff: torch.Tensor,
+        gates: torch.Tensor,
     ) -> torch.Tensor:
-        gates = torch.sigmoid(self.group_gate(edge_hidden)) * cutoff.unsqueeze(-1)
         values = self.value_projection(normalized)
         if self.fuse_scalar and self._can_fuse(values) and gates.dtype == values.dtype:
             from ._triton_scalar import scalar_message
@@ -155,6 +162,23 @@ class MessageBlock(_ScalarMessageBlock):
             self.vector_mix = None
         self._init_scalar_update(channels, activation, norm_eps)
 
+    def _gates(self, edge_hidden, cutoff):
+        envelope = cutoff.unsqueeze(-1)
+        if self.training and self.fuse_angular and self._can_fuse(edge_hidden):
+            # The two projections share the same large per-edge input. Join
+            # the small weight matrices so their backward also shares a GEMM.
+            weight = torch.cat((self.group_gate.weight, self.vector_gate.weight))
+            bias = torch.cat((self.group_gate.bias, self.vector_gate.bias))
+            logits = torch.nn.functional.linear(edge_hidden, weight, bias)
+            return (logits.sigmoid() * envelope).split(
+                (self.message_groups, self.angular_channels), dim=-1
+            )
+        scalar = self.group_gate(edge_hidden).sigmoid() * envelope
+        vector = None
+        if self.vector_gate is not None:
+            vector = self.vector_gate(edge_hidden).sigmoid() * envelope
+        return scalar, vector
+
     def forward(
         self,
         hidden: torch.Tensor,
@@ -173,14 +197,25 @@ class MessageBlock(_ScalarMessageBlock):
         distances = torch.linalg.norm(vectors, dim=-1)
         unit_vectors = vectors / distances.clamp_min(1.0e-12).unsqueeze(-1)
         edge_hidden, cutoff = self._edge_features(types, center, neighbor, distances)
-        scalar = self._scalar_message(normalized, center, neighbor, edge_hidden, cutoff)
+        scalar_gates, vector_gates = self._gates(edge_hidden, cutoff)
+        scalar = self._scalar_message(normalized, center, neighbor, scalar_gates)
         if self.angular_channels:
-            vector_gates = torch.sigmoid(self.vector_gate(edge_hidden)) * cutoff.unsqueeze(-1)
-            source = self.vector_source(normalized).index_select(0, neighbor)
-            edge_vectors = (vector_gates * source).unsqueeze(-1) * unit_vectors.unsqueeze(1)
-            vector_sum = hidden.new_zeros((n_atoms, self.angular_channels, 3))
-            vector_sum.index_add_(0, center, edge_vectors)
-            mixed = self.vector_mix(vector_sum.transpose(1, 2)).transpose(1, 2)
+            source = self.vector_source(normalized)
+            if (
+                self.fuse_angular
+                and self._can_fuse(source)
+                and source.dtype == vector_gates.dtype == unit_vectors.dtype
+            ):
+                from ._triton_vector import vector_message
+
+                aggregate = vector_message(source, vector_gates, unit_vectors, center, neighbor)
+            else:
+                values = vector_gates * source.index_select(0, neighbor)
+                edge_vectors = values.unsqueeze(-1) * unit_vectors.unsqueeze(1)
+                vector_sum = hidden.new_zeros((n_atoms, self.angular_channels, 3))
+                vector_sum.index_add_(0, center, edge_vectors)
+                aggregate = vector_sum.transpose(1, 2)
+            mixed = self.vector_mix(aggregate).transpose(1, 2)
             invariants = mixed.square().sum(dim=-1)
         else:
             invariants = hidden.new_empty((n_atoms, 0))
@@ -224,9 +259,8 @@ class AngularStateMessageBlock(_ScalarMessageBlock):
         if center.numel():
             distances = torch.linalg.norm(vectors, dim=-1)
             edge_hidden, cutoff = self._edge_features(types, center, neighbor, distances)
-            scalar = self._scalar_message(
-                self.input_norm(hidden), center, neighbor, edge_hidden, cutoff
-            )
+            gates = self.group_gate(edge_hidden).sigmoid() * cutoff.unsqueeze(-1)
+            scalar = self._scalar_message(self.input_norm(hidden), center, neighbor, gates)
             # Pack each order once per atom before gathering entire rows per edge.
             states = [state.contiguous() for state in states]
             bases = harmonics.split(widths, dim=-1)

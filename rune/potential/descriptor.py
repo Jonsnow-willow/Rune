@@ -459,6 +459,31 @@ def pair_coefficients(table, types, center, neighbor):
     return table.flatten(0, 1).index_select(0, pairs)
 
 
+class _FixedBasis(torch.autograd.Function):
+    """Contract coefficient rows against a geometry-only basis.
+
+    Its adjoint is a rank-one outer product per edge. Expressing it directly
+    avoids launching a batched GEMM with a reduction dimension of one.
+    """
+
+    @staticmethod
+    def forward(ctx, rows, basis):
+        ctx.save_for_backward(basis)
+        return torch.einsum("pnk,pk->pn", rows, basis)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (basis,) = ctx.saved_tensors
+        return grad.unsqueeze(-1) * basis.unsqueeze(1), None
+
+
+def project_pairs(rows, basis, *, fused):
+    # Keep the full geometry derivative when differentiating coordinates.
+    if fused and rows.requires_grad and not basis.requires_grad:
+        return _FixedBasis.apply(rows, basis)
+    return torch.einsum("pnk,pk->pn", rows, basis)
+
+
 class RadialDescriptor(nn.Module):
     def __init__(self, n_types, n_desc, k_max, r_c):
         super().__init__()
@@ -966,7 +991,7 @@ class Descriptor(nn.Module):
         )
         if pi_rad.numel():
             c_rad = pair_coefficients(self.radial.c_table, types, pi_rad, pj_rad)
-            pair_radial = torch.einsum("pnk,pk->pn", c_rad, fk_rad)
+            pair_radial = project_pairs(c_rad, fk_rad, fused=fused)
             q_radial = positions.new_zeros((n_atoms, self.radial.n_desc))
             q_radial.scatter_add_(
                 0, pi_rad.unsqueeze(-1).expand_as(pair_radial), pair_radial
@@ -984,7 +1009,7 @@ class Descriptor(nn.Module):
         num_lm = self.angular.L_max * (self.angular.L_max + 2)
         if pi_ang.numel():
             c_ang = pair_coefficients(self.angular.c_table, types, pi_ang, pj_ang)
-            gn_ang = torch.einsum("pnk,pk->pn", c_ang, fk_ang)
+            gn_ang = project_pairs(c_ang, fk_ang, fused=fused)
             unit = rij_ang * inv_ang.unsqueeze(-1)
             if fused and self.angular.L_max == 4:
                 from ._triton_harmonics import harmonics4

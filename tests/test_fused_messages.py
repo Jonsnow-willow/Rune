@@ -25,10 +25,17 @@ def _scalar(values, gates, center, neighbor):
     return torch.zeros_like(values).index_add(0, center, message)
 
 
+def _vector(source, gates, unit, center, neighbor):
+    values = (source[neighbor] * gates)[..., None] * unit[:, None]
+    result = source.new_zeros((source.shape[0], 32, 3))
+    return result.index_add(0, center, values).transpose(1, 2)
+
+
 def _cases(dtype, *, numerical=False):
     from rune.potential._triton_probes import probes
     from rune.potential._triton_scalar import scalar_message
     from rune.potential._triton_transport import transport
+    from rune.potential._triton_vector import vector_message
 
     rng = torch.Generator(device="cuda").manual_seed(20261212)
     n, e = (3, 5) if numerical else (8, 37)
@@ -54,6 +61,14 @@ def _cases(dtype, *, numerical=False):
             neighbor,
         )
     yield scalar_message, _scalar, None, (rand(n, 256), rand(e, 8)), center, neighbor
+    yield (
+        vector_message,
+        _vector,
+        3,
+        (rand(n, 32), rand(e, 32), rand(e, 3)),
+        center,
+        neighbor,
+    )
 
 
 def _strided_like(x, rng):
@@ -162,10 +177,16 @@ class FusedMessageTests(unittest.TestCase):
         self.assertTrue(torch.autograd.gradgradcheck(fn, inputs, fast_mode=True))
 
     def test_model_force_and_virial_parameter_gradients(self):
+        for state_l_max in (0, 4):
+            with self.subTest(state_l_max=state_l_max):
+                self._check_model_gradients(state_l_max)
+
+    def _check_model_gradients(self, state_l_max):
         from test_mobius_equivariant import _model, _batch
 
         model = _model(
             "cuda",
+            state_l_max=state_l_max,
             hidden_dim=64,
             angular_channels=32,
             message_basis_size=17,

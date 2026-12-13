@@ -84,6 +84,8 @@ class CudaGraphCache:
             weights, device=device, dtype=self.parameters[0].dtype
         )
         self.steps: dict[Bucket, _CapturedStep] = {}
+        self.pin_inputs = False
+        self._transfers = []
 
     def _backward(self, inputs, leaves):
         prediction = torch.func.functional_call(self.model, leaves, (inputs,))
@@ -139,6 +141,16 @@ class CudaGraphCache:
         return _CapturedStep(graph, inputs, statistics, gradients)
 
     def _load_step(self, batch, global_counts):
+        if self.pin_inputs:
+            # Bound the number of outstanding host buffers even when workers
+            # prepare batches faster than the GPU consumes them. PyTorch's
+            # pinned allocator retains each buffer until its copy completes.
+            if len(self._transfers) == 2:
+                self._transfers.pop(0).synchronize()
+            batch = {
+                k: v.pin_memory() if isinstance(v, torch.Tensor) and v.device.type == "cpu" else v
+                for k, v in batch.items()
+            }
         # The pin-memory worker may convert tuples to lists.
         key = tuple(batch["graph_bucket"])
         if key not in self.steps:
@@ -153,6 +165,8 @@ class CudaGraphCache:
                     src = global_counts if name == "global_counts" else batch[name]
                     dest.copy_(src, non_blocking=True)
 
+        if self.pin_inputs:
+            self._transfers.append(torch.cuda.current_stream(self.device).record_event())
         return step
 
     def replay(self, batch, global_counts=None):

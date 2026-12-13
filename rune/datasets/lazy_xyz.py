@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import mmap
 import shlex
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,10 @@ class LazyDataset(Dataset):
         frame_stride: int = 1,
         max_frames: int | None = None,
         require_forces: bool = True,
+        mmap_xyz: bool = False,
     ):
+        self._file = None
+        self.mmap_xyz = mmap_xyz
         self.xyz_path = Path(xyz_path)
         self.model_params = model_params
         self.require_forces = require_forces
@@ -32,6 +36,7 @@ class LazyDataset(Dataset):
         self.cutoff_angular = model_params["rcut_angular"]
         self.max_neighbors_radial = model_params["max_neighbors_radial"]
         self.max_neighbors_angular = model_params["max_neighbors_angular"]
+        self.compact_edges = False
         self.z2id = {
             atomic_numbers[element]: idx for idx, element in enumerate(self.elements)
         }
@@ -45,7 +50,6 @@ class LazyDataset(Dataset):
         )
         if len(self.offsets) == 0:
             raise ValueError(f"No frames found in {self.xyz_path}")
-        self._file = None
 
     def __len__(self):
         return int(len(self.offsets))
@@ -69,7 +73,23 @@ class LazyDataset(Dataset):
 
     def _get_file(self):
         if self._file is None:
-            self._file = self.xyz_path.open("rb")
+            stream = self.xyz_path.open("rb")
+            if self.mmap_xyz:
+                try:
+                    mapping = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+                except (OSError, ValueError, OverflowError):
+                    # Some shared filesystems do not support file mappings.
+                    self._file = stream
+                else:
+                    stream.close()
+                    self._file = mapping
+                    if hasattr(mapping, "madvise") and hasattr(mmap, "MADV_RANDOM"):
+                        try:
+                            mapping.madvise(mmap.MADV_RANDOM)
+                        except OSError:
+                            pass  # Read-ahead hints are optional.
+            else:
+                self._file = stream
         return self._file
 
     def _read_frame(self, offset: int) -> dict[str, Any]:
@@ -138,14 +158,16 @@ class LazyDataset(Dataset):
             cutoff_angular=self.cutoff_angular,
             max_neighbors_radial=self.max_neighbors_radial,
             max_neighbors_angular=self.max_neighbors_angular,
+            compact=self.compact_edges,
         )
 
+        index = "edges" if self.compact_edges else "neighbors"
         result = {
             "n_atoms": n_atoms,
             "types": torch.tensor(types, dtype=torch.long),
             "positions": torch.from_numpy(frame["positions"]).float(),
-            "radial_neighbors": torch.from_numpy(neighbors_rad).long(),
-            "angular_neighbors": torch.from_numpy(neighbors_ang).long(),
+            f"radial_{index}": torch.from_numpy(neighbors_rad).long(),
+            f"angular_{index}": torch.from_numpy(neighbors_ang).long(),
             "radial_offsets": torch.from_numpy(offsets_rad).float(),
             "angular_offsets": torch.from_numpy(offsets_ang).float(),
         }

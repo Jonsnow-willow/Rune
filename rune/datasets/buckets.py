@@ -36,6 +36,18 @@ def collate_graph_batch(items, *, buckets, params, batch_size, loss):
     return packed
 
 
+def _edge_data(batch, kind):
+    offsets = batch[f"{kind}_offsets"]
+    if f"{kind}_edges" in batch:
+        centers, neighbors = batch[f"{kind}_edges"]
+        return centers, neighbors, offsets
+    # nonzero visits slots in the same row-major order as the dense mask in
+    # Descriptor._pair_geometry, including repeated periodic images.
+    table = batch[f"{kind}_neighbors"]
+    centers, slots = (table != -1).nonzero(as_tuple=True)
+    return centers, table[centers, slots], offsets[centers, slots]
+
+
 def pack_graph_batch(
     batch: dict, buckets: Sequence[Bucket], params: dict
 ) -> tuple[Bucket, dict] | None:
@@ -49,10 +61,8 @@ def pack_graph_batch(
     if not any(n <= capacity for capacity, _, _ in buckets):
         return None
 
-    # nonzero visits slots in the same row-major order as the dense mask in
-    # Descriptor._pair_geometry, including repeated periodic images.
-    radial = (batch["radial_neighbors"] != -1).nonzero(as_tuple=True)
-    angular = (batch["angular_neighbors"] != -1).nonzero(as_tuple=True)
+    radial = _edge_data(batch, "radial")
+    angular = _edge_data(batch, "angular")
     nr, na = radial[0].numel(), angular[0].numel()
     if not nr or not na:
         return None
@@ -82,17 +92,16 @@ def pack_graph_batch(
             padded[:n] = values
             packed[name] = padded
 
-    for kind, capacity, (centers, slots) in (
+    for kind, capacity, (centers, neighbors, offsets) in (
         ("radial", radial_cap, radial),
         ("angular", angular_cap, angular),
     ):
         length = centers.numel()
-        offsets = batch[f"{kind}_offsets"]
         edges = centers.new_empty((2, capacity))
         shifts = offsets.new_zeros((capacity, 3))
         edges[0, :length] = centers
-        edges[1, :length] = batch[f"{kind}_neighbors"][centers, slots]
-        shifts[:length] = offsets[centers, slots]
+        edges[1, :length] = neighbors
+        shifts[:length] = offsets
         if length < capacity:
             # Nonzero periodic self-images at the cutoff avoid singular
             # directions and cannot interact with any real atom.

@@ -37,9 +37,23 @@ class RMSNorm(nn.Module):
             raise ValueError("RMSNorm dimension must be positive.")
         self.dimension = int(dimension)
         self.eps = float(eps)
+        self.fused = False
         self.weight = nn.Parameter(torch.ones(self.dimension))
 
     def forward(self, values: torch.Tensor) -> torch.Tensor:
+        if (
+            self.fused
+            and self.training
+            and values.is_cuda
+            and values.ndim == 2
+            and values.dtype == self.weight.dtype
+            and values.dtype in (torch.float32, torch.float64)
+            and not torch.is_autocast_enabled()
+            and not torch.are_deterministic_algorithms_enabled()
+        ):
+            from ._triton_rms import rms_norm
+
+            return rms_norm(values, self.weight, self.eps)
         scale = torch.rsqrt(values.square().mean(dim=-1, keepdim=True) + self.eps)
         return values * scale * self.weight
 

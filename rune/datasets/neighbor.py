@@ -42,14 +42,43 @@ def _append_edges(table, rows, cols, shifts):
     offsets[rows, slots] = shifts
 
 
-def _check_capacity(table):
-    nbr, _, counts = table
-    overflow = np.flatnonzero(counts > nbr.shape[1])
+def _check_capacity(counts, limit):
+    overflow = np.flatnonzero(counts > limit)
     if overflow.size:
         raise ValueError(
-            f"Neighbor count {counts[overflow[0]]} exceeds max_neighbors={nbr.shape[1]}. "
+            f"Neighbor count {counts[overflow[0]]} exceeds max_neighbors={limit}. "
             "Increase max_neighbors_radial/max_neighbors_angular."
         )
+
+
+def _compact_edges(tiles, n_atoms, limits):
+    """Collect directed edges without allocating a dense table per structure."""
+    counts = np.zeros((2, n_atoms), dtype=np.int64)
+    chunks = ([], [])
+    for kind, rows, cols, shifts in tiles:
+        if not rows.size:
+            continue
+        counts[kind] += np.bincount(rows, minlength=n_atoms)
+        if (counts[kind] <= limits[kind]).all():
+            chunks[kind].append((np.stack((rows, cols)), shifts.astype(np.float32)))
+
+    result = []
+    for kind, parts in enumerate(chunks):
+        _check_capacity(counts[kind], limits[kind])
+        if not parts:
+            edges = np.empty((2, 0), dtype=np.int64)
+            shifts = np.empty((0, 3), dtype=np.float32)
+        elif len(parts) == 1:
+            edges, shifts = parts[0]
+        else:
+            edges = np.concatenate([p[0] for p in parts], axis=1)
+            shifts = np.concatenate([p[1] for p in parts])
+            # Image tiles can revisit a center. Preserve image and neighbor
+            # order within each row, exactly as in the dense table.
+            order = np.argsort(edges[0], kind="stable")
+            edges, shifts = edges[:, order], shifts[order]
+        result.extend((edges, shifts))
+    return tuple(result)
 
 
 def build_neighbor_list(
@@ -60,6 +89,8 @@ def build_neighbor_list(
     cutoff_angular,
     max_neighbors_radial,
     max_neighbors_angular,
+    *,
+    compact=False,
 ):
     positions = np.asarray(positions, dtype=np.float64)
     cell = np.asarray(cell, dtype=np.float64)
@@ -71,10 +102,22 @@ def build_neighbor_list(
     if cell.shape != (3, 3):
         raise ValueError(f"cell should have shape (3, 3), got {cell.shape}.")
 
-    radial = _empty_table(n_atoms, max_neighbors_radial)
-    angular = _empty_table(n_atoms, max_neighbors_angular)
+    limits = (max_neighbors_radial, max_neighbors_angular)
+    tiles = _edge_tiles(positions, cell, pbc, cutoff_radial, cutoff_angular)
+    if compact:
+        return _compact_edges(tiles, n_atoms, limits)
+    tables = tuple(_empty_table(n_atoms, limit) for limit in limits)
+    for kind, rows, cols, shifts in tiles:
+        _append_edges(tables[kind], rows, cols, shifts)
+    for (_, _, counts), limit in zip(tables, limits):
+        _check_capacity(counts, limit)
+    return tables[0][:2] + tables[1][:2]
+
+
+def _edge_tiles(positions, cell, pbc, cutoff_radial, cutoff_angular):
+    n_atoms = len(positions)
     if n_atoms == 0:
-        return radial[:2] + angular[:2]
+        return
 
     rc_max = max(float(cutoff_radial), float(cutoff_angular))
     if not pbc.any():
@@ -124,17 +167,10 @@ def build_neighbor_list(
                 dist2[diag, 0, start + diag] = np.inf
 
             # Flat indices visit each center's images and then atoms in order.
-            for table, cutoff_sq in (
-                (radial, cutoff_radial_sq),
-                (angular, cutoff_angular_sq),
-            ):
+            for kind, cutoff_sq in enumerate((cutoff_radial_sq, cutoff_angular_sq)):
                 selected = np.flatnonzero(dist2 < cutoff_sq)
                 rows = selected // (images.size * n_atoms)
                 cols = selected % n_atoms
                 offsets = delta.reshape(-1, 3).take(selected, axis=0)
                 offsets -= base.reshape(-1, 3).take(rows * n_atoms + cols, axis=0)
-                _append_edges(table, rows + start, cols, offsets)
-
-    _check_capacity(radial)
-    _check_capacity(angular)
-    return radial[:2] + angular[:2]
+                yield kind, rows + start, cols, offsets
