@@ -149,8 +149,14 @@ device, model and memory checks. Use the same configuration on every rank.
   further compilation. Capture errors, device faults and nonfinite results
   during preflight propagate to the caller.
 * Distributed runs with atom counts and more than one structure per rank
-  balance global batches before calibration. Native DDP remains the default.
-  Explicit `ddp_graph_overlap = true` retains the optional split reducer.
+  balance global batches before calibration. For NCCL graph training, auto
+  overlaps the network reduction with descriptor gradients when the startup
+  budget is met, each rank has at most 16 structures per batch, all parameters
+  are trainable FP32, and both force and virial losses are active. The batch
+  cutoff is a heuristic from two A100s on OMat24. At 32 structures per rank
+  the speedup varied by architecture. Set `ddp_graph_overlap = false` for
+  native DDP or `true` to request overlap outside the heuristic. Check
+  `reducer` in `logs/acceleration.json` for the effective choice.
   Gradient accumulation disables capture independently of message fusion.
 * A shape-based estimate accounts for private graph pools, force workspaces
   and gradients. The planner uses the smallest rank budget, at most half of

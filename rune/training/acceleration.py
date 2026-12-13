@@ -14,6 +14,7 @@ from torch.utils.data import ConcatDataset
 from ..datasets.lazy_xyz import LazyDataset
 from ..potential.layers import RMSNorm
 from .cuda_graph import training_buckets
+from .graph_overlap import OverlapGraphCache
 from .triton_preflight import preflight, set_fusion
 
 
@@ -81,6 +82,30 @@ def _common_failures(failures, context):
     return result
 
 
+def _use_overlap(model, config, context, *, enough):
+    """Choose the reducer before planning graph memory and checking rank agreement."""
+    runtime = config["runtime"]
+    requested = runtime.get("ddp_graph_overlap")
+    if not context.is_distributed or requested is False or not runtime.get("cuda_graph_buckets"):
+        return False
+    if runtime["gradient_accumulation_steps"] != 1:
+        return False
+    trainable = {k: p for k, p in model.named_parameters() if p.requires_grad}
+    if not set(OverlapGraphCache.table_names) < trainable.keys():
+        return False
+    dtypes = {p.dtype for p in trainable.values()}
+    if requested is True:
+        return len(dtypes) == 1
+    # In the OMat24 sweep small batches benefited across all four architectures.
+    # At 32 structures per rank the extra work sometimes outweighed the gain.
+    return (
+        runtime.get("acceleration") == "auto" and enough and context.backend == "nccl"
+        and config["data"]["batch_size"] <= 16
+        and dtypes == {torch.float32} and all(p.requires_grad for p in model.parameters())
+        and config["loss"]["forces"] > 0 and config["loss"]["virial"] > 0
+    )
+
+
 class AccelerationPlan:
     def __init__(self, model, plugin_identity, completed_epochs):
         self.model = model
@@ -97,7 +122,7 @@ class AccelerationPlan:
         runtime, data = config["runtime"], config["data"]
         self.mode = runtime.get("acceleration")
         self.auto = self.mode == "auto"
-        self.overlap = context.is_distributed and runtime.get("ddp_graph_overlap", False)
+        self.overlap = False
         mobius = self.plugin.get("reference") == "rune.potential"
         local_size = math.ceil(len(dataset) / context.world_size)
         remaining = max(0, config["optimizer"]["epochs"] - self.completed_epochs)
@@ -136,6 +161,7 @@ class AccelerationPlan:
                 and not torch.are_deterministic_algorithms_enabled()
             )
             runtime.setdefault("cuda_graph_buckets", "auto" if enough else [])
+            self.overlap = _use_overlap(self.model, config, context, enough=enough)
             if context.is_distributed:
                 # Check the decisions before any conditional calibration or
                 # preflight collective. A local fallback must not strand peers.
@@ -153,6 +179,7 @@ class AccelerationPlan:
             if eligible:
                 self._preflight(config, context, enough)
             else:
+                self.overlap = False
                 self.reasons["device"] = "requires NVIDIA Möbius with deterministic mode off on all ranks"
                 if mobius:
                     set_fusion(self.model, messages=False, descriptors=False)
@@ -160,6 +187,7 @@ class AccelerationPlan:
                 runtime.update(triton_messages=False, triton_descriptors=False)
         else:
             # Preserve the explicit switches of existing configurations.
+            self.overlap = _use_overlap(self.model, config, context, enough=False)
             for target in ("messages", "descriptors"):
                 if runtime.get(f"triton_{target}", False):
                     enable = getattr(self.model, f"enable_triton_{target}", None)

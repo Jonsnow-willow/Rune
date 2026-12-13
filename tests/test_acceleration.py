@@ -111,6 +111,40 @@ class AccelerationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Ranks disagree"):
                 self.plan().configure_data(range(8), self.config(), context)
 
+    def test_auto_overlap_selection_and_overrides(self):
+        context = DistributedContext(0, 0, 2, "nccl", torch.device("cuda", 0))
+        self.model.float()
+
+        def identical_ranks(gathered, local):
+            gathered[:] = [local, local]
+
+        def decide(extra="", batch=16, *, completed=0, virial=0.1):
+            cfg = self.config(AUTO + extra)
+            cfg["data"]["batch_size"] = batch
+            cfg["loss"]["virial"] = virial
+            plan = self.plan(completed)
+            with (
+                patch.object(policy.dist, "all_gather_object", side_effect=identical_ranks),
+                patch.object(policy, "preflight", return_value={}),
+            ):
+                plan.configure_data(range(4096), cfg, context)
+            return plan.overlap
+
+        self.assertTrue(decide())
+        self.assertFalse(decide("ddp_graph_overlap = false"))
+        self.assertFalse(decide("cuda_graph_buckets = []"))
+        self.assertFalse(decide("gradient_accumulation_steps = 2"))
+        self.assertFalse(decide(batch=32))
+        self.assertTrue(decide("ddp_graph_overlap = true", batch=32))
+        self.assertFalse(decide(completed=499))
+        self.assertFalse(decide(virial=0.0))
+        self.model.double()
+        self.assertFalse(decide())
+        self.assertTrue(decide("ddp_graph_overlap = true"))
+        self.model.float().descriptor.angular.c_table.requires_grad_(False)
+        self.assertFalse(decide())
+        self.assertFalse(decide("ddp_graph_overlap = true"))
+
     def test_cumulative_budget_and_free_memory_recheck(self):
         plan = self.plan()
         plan.configure_data(range(200), self.config(), self.cpu)

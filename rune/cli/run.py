@@ -131,7 +131,8 @@ def load_config(path: str | Path = ".") -> dict[str, Any]:
     if config["runtime"]["acceleration"] == "auto":
         for section, keys in (
             ("data", ("balance_batches", "mmap_xyz")),
-            ("runtime", ("cuda_graph_buckets", "triton_descriptors", "triton_messages")),
+            ("runtime", ("cuda_graph_buckets", "triton_descriptors", "triton_messages",
+                         "ddp_graph_overlap")),
         ):
             for key in keys:
                 if key not in raw.get(section, {}):

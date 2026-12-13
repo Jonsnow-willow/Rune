@@ -127,18 +127,13 @@ class GradientTrainer:
         training_module = model
         if buckets:
             cache_type = CudaGraphCache
-            if runtime.get("ddp_graph_overlap", False) and self.context.is_distributed:
-                trainable = {k: p for k, p in model.named_parameters() if p.requires_grad}
-                if (
-                    set(OverlapGraphCache.table_names) < trainable.keys()
-                    and len({p.dtype for p in trainable.values()}) == 1
-                ):
-                    cache_type = OverlapGraphCache
-                    # Möbius constants do not change between steps. The scaler
-                    # is initialized by global extrema or loaded on every rank.
-                    ddp_options = dict(ddp_options, broadcast_buffers=False)
-                    if self.context.is_main_process:
-                        print("DDP graph overlap enabled.")
+            if self.acceleration.overlap:
+                cache_type = OverlapGraphCache
+                # Möbius constants do not change between steps. The scaler
+                # is initialized by global extrema or loaded on every rank.
+                ddp_options = dict(ddp_options, broadcast_buffers=False)
+                if self.context.is_main_process:
+                    print("DDP graph overlap enabled.")
             self.graphs = cache_type(
                 model,
                 [config["loss"][name] for name in LOSS_TERMS],
