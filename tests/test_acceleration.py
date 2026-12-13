@@ -115,10 +115,14 @@ class AccelerationTests(unittest.TestCase):
             self.plan().configure_data(range(8), self.config(), context)
             changed = self.config()
             changed["loss"]["virial"] *= 2
+            logging = self.config(AUTO + "progress_log_interval = 20")
+            validation = self.config()
+            validation["data"]["test_file"] = "valid.xyz"
             for options, completed, size in (
                 (self.config(), 0, 9), (self.config(), 500, 8),
                 (self.config('[runtime]\nacceleration = "off"'), 0, 8),
                 (self.config(""), 0, 8), (changed, 0, 8),
+                (logging, 0, 8), (validation, 0, 8),
             ):
                 with self.assertRaisesRegex(ValueError, "Ranks disagree"):
                     self.plan(completed).configure_data(range(size), options, context)

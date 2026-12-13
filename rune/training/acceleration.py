@@ -169,6 +169,7 @@ class AccelerationPlan:
             settings = (
                 self.mode, self.completed_epochs, remaining, self.plugin.get("reference"),
                 len(dataset), data["batch_size"], data.get("balance_batches"),
+                data.get("test_file") is not None, runtime["progress_log_interval"],
                 data["shuffle"], runtime["seed"], runtime.get("cuda_graph_buckets"),
                 runtime["cuda_graph_max_buckets"], runtime["cuda_graph_sample_size"],
                 runtime["gradient_accumulation_steps"], runtime.get("triton_messages"),

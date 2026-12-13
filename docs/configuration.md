@@ -135,7 +135,8 @@ For example, `triton_messages = false` disables message fusion alone and
 `cuda_graph_buckets = []` disables capture. Explicit requests remain subject to
 device, model and memory checks. Use the same configuration on every rank.
 Before calibration, all ranks compare the training mode, epoch range, data
-length, loss weights, parameter layout and graph settings. Conflicts abort
+length, loss weights, parameter layout, graph settings, validation presence
+and progress logging interval. Conflicts abort
 startup before a rank can skip a collective required by its peers.
 
 * The trainer estimates full batches per rank from the actual dataset,
