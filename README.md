@@ -33,16 +33,15 @@ See [environment setup](docs/installation.md) for Windows and CUDA details.
 
 ## Möbius-OAM models
 
-[Earth](models/mobius-earth/README.md) and [Mars](models/mobius-mars/README.md)
-include trained weights for 89 elements and recipes for `rune.potential`.
-Earth uses local invariant features. Mars adds angular states up to order four.
-See the [model catalog](models/README.md) for both recipes and checksums.
-The earlier Local, MP and EQ weights remain on [main](https://github.com/Jonsnow-willow/Rune/tree/main/models).
+[Earth](models/mobius-earth/README.md), [Mars](models/mobius-mars/README.md)
+and [Moon](models/mobius-moon/README.md) cover 89 elements.
+The [model catalog](models/README.md) compares their architectures,
+Matbench Discovery scores and GPUMD support, and links to weights and recipes.
 
 ## Use a trained model
 
-Evaluate a silicon cell with Earth, or substitute `models/mobius-mars/model.pt`
-or a training checkpoint that includes Si.
+This example evaluates a silicon cell with Earth. To try Mars or Moon,
+change the model directory to `mobius-mars` or `mobius-moon`.
 
 ```python
 from ase.build import bulk
@@ -85,7 +84,7 @@ the run layout and checkpoint path.
 
 ## Deploy in GPUMD
 
-Export a native text potential from either model or a current training checkpoint.
+Export a native text potential from any of the three models or a training checkpoint.
 
 ```python
 from rune.potential.plugin import load_model, export_model

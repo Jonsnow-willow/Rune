@@ -13,8 +13,8 @@ and training configurations. Commands are written for the project root.
 | Export a potential and run it in GPUMD | [Deployment](deployment.md) |
 | Understand the software and four Möbius architectures | [Architecture](architecture.md) |
 
-The [model directory](../models/README.md) includes the Earth and Mars
-checkpoints, their training recipes and instructions for checking predictions.
+The [model catalog](../models/README.md) compares Earth, Mars and Moon
+and links to their weights and training recipes.
 The [deployment guide](deployment.md) explains how to export native text potentials.
 Use the [ASE interface](inference.md) for prediction and the
 [training guide](training.md) to prepare runs with your own labeled data.
