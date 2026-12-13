@@ -2,8 +2,8 @@
 
 [Documentation](README.md) · [Model cards](../models/README.md)
 
-Use the bundled Earth or Mars weights, or a checkpoint from a
-[training run](training.md) with `plugin = "rune.potential"`.
+Use the bundled [Earth, Mars or Moon weights](../models/README.md) or a
+checkpoint from a [training run](training.md) with `plugin = "rune.potential"`.
 All four architectures support the same ASE interface. Run these examples
 from the repository root.
 

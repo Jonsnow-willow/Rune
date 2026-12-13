@@ -2,9 +2,9 @@
 
 [Documentation](README.md) · [Inference with ASE](inference.md)
 
-To deploy Earth, Mars or a current training checkpoint in GPUMD, export `mobius.txt`,
-compile GPUMD with the Möbius CUDA adapter and prepare your simulation inputs. GPUMD reads the exported text potential;
-the `.pt` file is used by RUNE's Python interface.
+To run [Earth, Mars or Moon](../models/README.md) in GPUMD, export the
+RUNE `.pt` weights to `mobius.txt`, compile GPUMD with the Möbius CUDA
+adapter and prepare the simulation inputs.
 
 Run the preparation commands below from the RUNE project root, using the
 Python environment configured for [ASE inference](inference.md). Export works
@@ -14,25 +14,23 @@ PyTorch, or LibTorch.
 
 ## Export a checkpoint
 
-Generate separate text potentials for [Earth and Mars](../models/README.md).
+The example exports each model to its own directory under `runs/gpumd/`.
 For your own model, pass the path to its training checkpoint to `load_model`.
 
 ```bash
 python - <<'PY'
 from rune.potential.plugin import load_model, export_model
 
-for name in ("earth", "mars"):
+for name in ("earth", "mars", "moon"):
     model = load_model(f"models/mobius-{name}/model.pt", device="cpu")
     export_model(model, f"runs/gpumd/{name}/mobius.txt")
 PY
 ```
 
-The exporter creates the output directory and stores `state_l_max`,
-`message_layers` and `angular_channels` alongside the weights. With both
-`state_l_max > 0` and `message_layers > 0`, it writes schema 4 for per-order
-transport and harmonic injection. With either setting at zero, it writes
-schema 3. To run an older schema 3 export with both settings positive, use
-the adapter version that produced it.
+Earth, Mars and Moon all export as schema 3. For example, Moon has
+`state_l_max = 0` and `message_layers = 2`. The exporter writes schema 4
+only when both values are positive. For an older schema 3 export with both
+values positive, use the adapter version that produced it.
 
 ## Compile GPUMD with Möbius
 
@@ -71,17 +69,18 @@ With `GPUMD_MOBIUS` disabled, the native evaluator is not compiled.
 
 ## Run a simulation
 
-Prepare your GPUMD structure and `run.in` alongside the exported potential.
-For Earth, the simulation directory should contain
+Place `model.xyz` and `run.in` beside the exported `mobius.txt`. For Earth
+or Mars, use `runs/gpumd/earth/` or `runs/gpumd/mars/`. The example below
+shows the layout for [Moon](../models/mobius-moon/README.md).
 
 ```text
-runs/gpumd/earth/
+runs/gpumd/moon/
 ├── mobius.txt
 ├── model.xyz
 └── run.in
 ```
 
-Select the potential in `run.in` with:
+All three models use the same line in `run.in`.
 
 ```text
 potential mobius.txt
@@ -92,8 +91,10 @@ step, and requested outputs, then run the built executable in that simulation
 directory. The evaluator calculates atomic energies, conservative forces, and
 virials, including periodic images in small cells and the configured ZBL term.
 
-Partial-system potential assignments are not supported. Exceeding a configured
-neighbor limit produces an error rather than silently truncating the list.
-Heat-current observables (`compute_hac`, `compute_hnemd`, `compute_hnemdec`,
-`compute_shc` and `compute ... jp`) require `state_l_max = 0` and
-`message_layers = 0`.
+The evaluator requires a potential for the full system and reports an error
+if a neighbor count exceeds the configured limit.
+
+Only Earth supports heat current and HNEMD among these three models.
+The GPUMD commands `compute_hac`, `compute_hnemd`, `compute_hnemdec`,
+`compute_shc` and `compute ... jp` require both `state_l_max = 0` and
+`message_layers = 0`. Mars has angular states and Moon has message layers.
