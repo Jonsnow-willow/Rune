@@ -43,7 +43,7 @@ void validate_architecture(const Model& model) {
 Model read_model(const char* path) {
   std::ifstream in(path);
   require(bool(in), std::string("cannot open ") + path);
-  expect(in, "mobius1");
+  expect(in, "mobius");
   Model model;
   int count = 0;
   require(bool(in >> count) && count > 0 && count <= 118, "invalid element count");
@@ -51,10 +51,6 @@ Model read_model(const char* path) {
   for (auto& element : model.elements) require(bool(in >> element), "missing element");
   require(std::set<std::string>(model.elements.begin(), model.elements.end()).size() ==
               model.elements.size(), "duplicate elements");
-  expect(in, "schema");
-  int schema;
-  require(bool(in >> schema) && (schema == 3 || schema == 4),
-          "unsupported native schema");
   expect(in, "ints");
   require(bool(in >> count) && count > 0 && count < 1000, "invalid integer metadata count");
   for (int n = 0; n < count; ++n) {
@@ -63,10 +59,6 @@ Model read_model(const char* path) {
     require(model.ints.emplace(key, value).second, "duplicate integer metadata");
   }
   validate_architecture(model);
-  if (model.passes_angular_states())
-    require(schema == 4, "schema 3 uses the previous first-order vector kernel for angular-state messages");
-  else
-    require(schema == 3, "schema 4 requires positive state_l_max and message_layers");
   expect(in, "reals");
   require(bool(in >> count) && count > 0 && count < 1000, "invalid real metadata count");
   for (int n = 0; n < count; ++n) {
@@ -74,6 +66,12 @@ Model read_model(const char* path) {
     require(bool(in >> key >> value) && std::isfinite(value), "invalid real metadata");
     require(model.reals.emplace(key, value).second, "duplicate real metadata");
   }
+  const std::set<std::string> real_fields = {
+      "rcut_radial", "rcut_angular", "message_cutoff", "norm_eps", "zbl_rc_inner", "zbl_rc_outer"};
+  for (const auto& field : model.reals)
+    require(real_fields.count(field.first), "unsupported real field: "+field.first);
+  for (const auto& key : real_fields)
+    require(model.reals.count(key), "missing real field: "+key);
   expect(in, "tensors");
   require(bool(in >> count) && count > 0 && count < 100000, "invalid tensor count");
   for (int n = 0; n < count; ++n) {
@@ -120,7 +118,9 @@ Model read_model(const char* path) {
   const int l=model.i("l_max"), components=l*(l+2), ec=model.i("angular_channels");
   const int el=model.i("state_l_max"), md=model.i("message_dim");
   require(q == nr+na*model.i("num_L"), "descriptor dimension mismatch");
+  std::set<std::string> expected_tensors = {"desc.basis_terms", "desc.invariant_terms"};
   auto shape = [&](const std::string& name, int rows, int cols) {
+    expected_tensors.insert(name);
     const auto found=model.tensors.find(name);
     require(found!=model.tensors.end() && found->second.rows==rows && found->second.cols==cols,
             "missing or incorrectly shaped tensor '"+name+"'");
@@ -131,6 +131,11 @@ Model read_model(const char* path) {
   };
   shape("descriptor.radial.c_table",nt*nt*nr,model.i("k_max_radial"));
   shape("descriptor.angular.c_table",nt*nt*na,model.i("k_max_angular"));
+  // The checkpoint contains the angular coefficients alongside the derived polynomial tables.
+  shape("descriptor.angular.C3B",1,80); shape("descriptor.angular.C4B",1,5);
+  shape("descriptor.angular.C5B",1,3); shape("descriptor.angular.C4B2",1,5);
+  for (int order=1; order<=8; ++order)
+    shape("descriptor.angular.Z"+std::to_string(order),order+1,order+1);
   shape("q_scaler",1,q); shape("element_embedding.weight",nt,h);
   affine("input_projection",h,q); shape("output_norm.weight",1,h);
   shape("energy_heads.weight",nt,h); shape("energy_heads.bias",1,nt);
@@ -174,6 +179,8 @@ Model read_model(const char* path) {
     shape("zbl.atomic_numbers",1,nt); shape("zbl.universal_coefficients",4,2);
     shape("zbl.pair_parameters",model.i("zbl_flexible")?nt*(nt+1)/2:0,10);
   }
+  for (const auto& tensor : model.tensors)
+    require(expected_tensors.count(tensor.first), "unexpected tensor '"+tensor.first+"' for model architecture");
   return model;
 }
 
@@ -336,9 +343,8 @@ Mobius::Mobius(const char* model_path, int number_of_atoms) : model_(read_model(
   offsets_.resize(size_t(number_of_atoms)+1, mobius_native::Init::uninitialized);
   invalid_.resize(1, mobius_native::Init::uninitialized);
   rebuild_.resize(1, mobius_native::Init::uninitialized);
-  printf("Möbius native CUDA: %zu elements, %d message layers, state order %d, schema %d (double precision).\n",
-         model_.elements.size(), model_.i("message_layers"), model_.i("state_l_max"),
-         model_.passes_angular_states() ? 4 : 3);
+  printf("Möbius native CUDA: %zu elements, %d message layers, state order %d (double precision).\n",
+         model_.elements.size(), model_.i("message_layers"), model_.i("state_l_max"));
 }
 
 mobius_native::Edges Mobius::make_edges(Box& box, const GPU_Vector<int>& types,

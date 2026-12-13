@@ -1,4 +1,4 @@
-"""Check the published Earth and Mars recipes and their main-branch predictions."""
+"""Check the published Möbius recipes and fixed FP64 ASE predictions."""
 
 from pathlib import Path
 import unittest
@@ -13,8 +13,13 @@ from rune.potential import plugin
 
 _MODELS = Path(__file__).resolve().parents[1] / "models"
 
-# main e03310e, CPU ASE, first fine-tuning epoch. Load the same state tensors
-# promoted to FP64, using the original scalar and local_equivariant settings.
+_ARCHITECTURES = {
+    "mobius-earth": (0, 0),
+    "mobius-mars": (4, 0),
+    "mobius-moon": (0, 2),
+}
+
+# CPU ASE predictions for the published weights promoted to FP64.
 # Stress uses ASE Voigt order (xx, yy, zz, yz, xz, xy).
 _REFERENCE = {
     "mobius-earth": {
@@ -41,12 +46,25 @@ _REFERENCE = {
             -0.00122931408129, -0.00428729977532, 0.00847498655453,
         ],
     },
+    "mobius-moon": {
+        "energy": -17.076175222573625,
+        "forces": [
+            [0.53979853986651, 1.63873987455010, 0.38265361850979],
+            [-0.82749099680063, -1.24360470606950, -0.16117718190224],
+            [0.28769245693412, -0.39513516848059, -0.22147643660755],
+        ],
+        "stress": [
+            0.05038004123089, 0.07704121352224, 0.00520876879223,
+            -0.00140919388297, -0.00261624001469, 0.01382088090582,
+        ],
+    },
 }
 
 
 class PublishedModelTests(unittest.TestCase):
     def test_recipes_match_checkpoint(self):
-        for name, order in (("mobius-earth", 0), ("mobius-mars", 4)):
+        self.assertEqual(set(_ARCHITECTURES), set(_REFERENCE))
+        for name, architecture in _ARCHITECTURES.items():
             root = _MODELS / name
             checkpoint = torch.load(root / "model.pt", map_location="cpu", weights_only=True)
             for stage in ("pretrain", "finetune"):
@@ -56,10 +74,10 @@ class PublishedModelTests(unittest.TestCase):
                     self.assertEqual(checkpoint["plugin"]["reference"], config["plugin"])
                     params = load_plugin(config["plugin"]).resolve_params(config["params"])
                     self.assertEqual(params, checkpoint["model_params"])
-                    self.assertEqual((params["state_l_max"], params["message_layers"]), (order, 0))
+                    self.assertEqual((params["state_l_max"], params["message_layers"]), architecture)
                     self.assertEqual((params["angular_channels"], params["message_dim"]), (32, 192))
 
-    def test_ase_matches_main(self):
+    def test_published_ase_predictions(self):
         # The skew cell exercises periodic images and nonzero shear stresses.
         atoms = Atoms(
             "SiO2",

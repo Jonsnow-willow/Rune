@@ -48,42 +48,29 @@ def _scaled_model(device, *, order=_ORDER, layers=_LAYERS):
 
 
 class AngularStateMessageTests(unittest.TestCase):
-    def test_retired_architecture_fields_are_rejected_at_configuration_and_load(self):
+    def test_unknown_parameter_is_rejected_at_configuration_and_load(self):
         axes = dict(state_l_max=_ORDER, angular_channels=_CHANNELS, message_layers=_LAYERS)
-        for name, value in (("message_mode", "equivariant"), ("vector_channels", _CHANNELS),
-                            ("equivariant_channels", _CHANNELS), ("equivariant_l_max", _ORDER),
-                            ("eq_kernel_version", 1)):
-            with self.subTest(field=name), self.assertRaisesRegex(ValueError, name):
-                resolve_params({**_COMMON, **axes, name: value})
+        with self.assertRaisesRegex(ValueError, "unknown_field"):
+            resolve_params({**_COMMON, **axes, "unknown_field": 1})
         model = _model(axes, _device())
         with TemporaryDirectory() as directory:
             path = Path(directory) / "unsupported.pt"
             torch.save(dict(plugin={"name": PLUGIN_NAME}, model_state_dict=model.state_dict(),
-                            model_params={**model.params, "eq_kernel_version": 1}), path)
-            with self.assertRaisesRegex(ValueError, "eq_kernel_version"):
+                            model_params={**model.params, "unknown_field": 1}), path)
+            with self.assertRaisesRegex(ValueError, "unknown_field"):
                 load_model(path, device="cpu")
 
-    def test_legacy_angular_message_weights_cannot_load_as_new_messages(self):
+    def test_direction_gate_shape_must_match_state_order(self):
         with TemporaryDirectory() as directory:
-            path = Path(directory) / "legacy-angular-state.pt"
+            path = Path(directory) / "invalid-gate.pt"
             for order in (1, 4):
                 with self.subTest(order=order):
                     model = _model(dict(state_l_max=order, angular_channels=_CHANNELS,
                                         message_layers=1), "cpu")
                     weights = model.state_dict()
-                    prefix = "message_blocks.0."
-                    # The legacy kernel reused the scalar-state block's vector branch and scalar update.
-                    scalar_model = _model(dict(state_l_max=0, angular_channels=_CHANNELS,
-                                               message_layers=1), "cpu")
-                    weights.update({prefix + key: value
-                                    for key, value in scalar_model.message_blocks[0].state_dict().items()})
-                    gate = prefix + "direction_gates."
                     for suffix in ("weight", "bias"):
-                        weights[gate + suffix] = weights[gate + suffix][:_CHANNELS * (2 * order - 1)]
-                    if order > 1:
-                        weights[prefix + "higher_order_update.weight"] = weights[gate + "weight"].new_zeros(
-                            (model.message_dim, (order - 1) * _CHANNELS)
-                        )
+                        key = "message_blocks.0.direction_gates." + suffix
+                        weights[key] = weights[key][:-1]
                     torch.save(dict(plugin={"name": PLUGIN_NAME}, model_params=model.params,
                                     model_state_dict=weights), path)
                     with self.assertRaisesRegex(RuntimeError, r"size mismatch for message_blocks\.0\.direction_gates"):

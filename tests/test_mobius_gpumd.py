@@ -173,6 +173,10 @@ class NativeGPUMDTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 return result.stdout
             self.assertEqual(result.returncode, 0, result.stdout[-6000:])
+            self.assertIn(
+                f"{model.params['message_layers']} message layers, "
+                f"state order {model.params['state_l_max']} (double precision)", result.stdout,
+            )
             lines = (path / "native.xyz").read_text().splitlines()
             self.assertEqual(len(lines), steps * (len(atoms)+2))
             errors = dict(energy=0., force=0., virial=0.)
@@ -210,9 +214,9 @@ class NativeGPUMDTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.run_model(model_for(mode), self.small_atoms(), mode+"-small")
 
-    def test_published_earth_and_mars(self):
+    def test_published_models(self):
         models = Path(__file__).resolve().parents[1] / "models"
-        for name in ("mobius-earth", "mobius-mars"):
+        for name in ("mobius-earth", "mobius-mars", "mobius-moon"):
             with self.subTest(model=name):
                 model = load_model(models / name / "model.pt", device="cpu")
                 self.run_model(model.double().eval(), self.small_atoms(), name, steps=3)
@@ -244,31 +248,19 @@ class NativeGPUMDTests(unittest.TestCase):
         model = model_for("angular-state-messages", state_l_max=1, rcut_radial=3., rcut_angular=4.2)
         self.run_model(model, self.small_atoms(), "first-order-angular-messages")
 
-    def test_rejects_unsupported_native_formats(self):
+    def test_rejects_invalid_model_metadata(self):
         model = model_for("angular-state-messages")
-        for schema in (1, 2):
-            with self.subTest(schema=schema):
+        for name, field, replacement, error in (
+            ("section", "ints", "invalid", "expected 'ints'"),
+            ("integer", "state_l_max", "unknown_field", "unsupported integer field: unknown_field"),
+            ("real", "norm_eps", "unknown_field", "unsupported real field: unknown_field"),
+        ):
+            with self.subTest(name=name):
                 output = self.run_model(
-                    model, self.small_atoms(), f"unsupported-schema-{schema}", expect_failure=True,
-                    edit_model_text=lambda text: text.replace("schema 4\n", f"schema {schema}\n"),
+                    model, self.small_atoms(), f"invalid-{name}", expect_failure=True,
+                    edit_model_text=lambda text: text.replace(f"\n{field} ", f"\n{replacement} ", 1),
                 )
-                self.assertIn("unsupported native schema", output)
-
-        output = self.run_model(
-            model, self.small_atoms(), "legacy-angular-state", expect_failure=True,
-            edit_model_text=lambda text: text.replace("schema 4\n", "schema 3\n"),
-        )
-        self.assertIn("schema 3 uses the previous first-order", output)
-
-        def add_kernel_marker(text):
-            lines = text.splitlines(keepends=True)
-            fields = int(lines[2].split()[1])
-            lines[2:3] = [f"ints {fields+1}\n", "eq_kernel_version 1\n"]
-            return "".join(lines)
-
-        output = self.run_model(model, self.small_atoms(), "unsupported-kernel-marker",
-                                expect_failure=True, edit_model_text=add_kernel_marker)
-        self.assertIn("unsupported integer field: eq_kernel_version", output)
+                self.assertIn(error, output)
 
     def test_short_nve_matches_reference_each_step(self):
         for mode in ARCHITECTURES:
@@ -378,11 +370,19 @@ class NativeGPUMDTests(unittest.TestCase):
         output = self.run_model(
             model_for("local-angular"), self.small_atoms(), "local-equivariant-layers",
             expect_failure=True,
-            edit_model_text=lambda text: text.replace("schema 3\n", "schema 4\n").replace(
+            edit_model_text=lambda text: text.replace(
                 "\nmessage_layers 0\n", "\nmessage_layers 1\n"
             ),
         )
         self.assertIn("missing or incorrectly shaped tensor 'message_blocks.0.", output)
+
+    def test_local_model_rejects_message_weights(self):
+        output = self.run_model(
+            model_for("angular-state-messages"), self.small_atoms(), "unexpected-messages",
+            expect_failure=True,
+            edit_model_text=lambda text: text.replace("\nmessage_layers 2\n", "\nmessage_layers 0\n"),
+        )
+        self.assertIn("unexpected tensor 'message_blocks.0.", output)
 
     def test_trained_checkpoint_weights_and_runtime_dimensions(self):
         from test_mobius_local_equivariant import train_potential_checkpoint

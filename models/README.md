@@ -10,6 +10,18 @@ FP32 weights for ASE inference, fine-tuning and [GPUMD export](../docs/deploymen
 | [Mars](mobius-mars/README.md) | Local angular states up to order 4 | 3,877,835 | No | [model.pt](mobius-mars/model.pt) |
 | [Moon](mobius-moon/README.md) | Two message layers with transient vectors | 4,444,795 | No | [model.pt](mobius-moon/model.pt) |
 
+## GPUMD deployment
+
+[Export each checkpoint](../docs/deployment.md) to its own `mobius.txt`.
+One GPUMD build runs all three models. The evaluator reads `state_l_max` and
+`message_layers` from the file and checks the weights against those settings.
+
+We verified all three published checkpoints on an NVIDIA A100 using a
+four-atom Fe–C cell and a 216-atom silicon supercell. Over three NVE steps
+per system, the maximum absolute differences from FP64 RUNE were
+1.24 × 10⁻¹⁴ eV for atomic energies, 1.19 × 10⁻¹³ eV/Å for force components
+and 2.60 × 10⁻¹³ eV for total virial components.
+
 ## Matbench Discovery
 
 Moon achieved the highest combined performance score (CPS) of the three models.

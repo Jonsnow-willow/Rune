@@ -32,14 +32,15 @@ def install_gpumd(path):
     }
     texts = {key: value.read_text(encoding="utf-8") for key, value in paths.items()}
     force = texts["force"]
+    if 'new Mobius(' in force and 'strcmp(potential_name, "mobius")' not in force:
+        raise ValueError("Use a clean GPUMD source copy to install the Möbius potential.")
     force = _once(force, '#include "mobius/mobius.cuh"', '#include "force.cuh"',
                   '#include "force.cuh"\n#ifdef GPUMD_MOBIUS\n#include "mobius/mobius.cuh"\n#endif')
-    filename = "tokens[1].c_str()" if "const std::vector<std::string>& tokens" in force else "param[1]"
     anchor = '  if (strcmp(potential_name, "tersoff_1989") == 0) {'
-    force = _once(force, 'strcmp(potential_name, "mobius1")', anchor,
+    force = _once(force, 'strcmp(potential_name, "mobius")', anchor,
         '#ifdef GPUMD_MOBIUS\n'
-        '  if (strcmp(potential_name, "mobius1") == 0) {\n'
-        f'    potential.reset(new Mobius({filename}, number_of_atoms));\n'
+        '  if (strcmp(potential_name, "mobius") == 0) {\n'
+        '    potential.reset(new Mobius(tokens[1].c_str(), number_of_atoms));\n'
         '    if (mobius_heat_current_requested_ &&\n'
         '        !static_cast<Mobius*>(potential.get())->supports_heat_current())\n'
         '      PRINT_INPUT_ERROR("This Möbius architecture does not yet support heat-current/HNEMD observables.");\n'
@@ -59,10 +60,6 @@ void Force::check_mobius_heat_current(bool requested)
 }
 #endif
 '''
-    force = force.replace(
-        "Möbius message models do not yet support heat-current/HNEMD observables.",
-        "This Möbius architecture does not yet support heat-current/HNEMD observables.",
-    )
     header = _once(texts["header"], "mobius_heat_current_requested_", "  Force(void);",
         '  Force(void);\n#ifdef GPUMD_MOBIUS\n'
         '  void check_mobius_heat_current(bool requested);\n'
@@ -79,10 +76,7 @@ void Force::check_mobius_heat_current(bool requested)
   force.check_mobius_heat_current(mobius_heat);
 #endif
 '''
-    if marker in run:
-        run = re.sub(r"#ifdef GPUMD_MOBIUS\n  // Möbius multi-hop heat-current boundary\.[\s\S]*?#endif\n",
-                     insertion.lstrip("\n"), run, count=1)
-    else:
+    if marker not in run:
         pattern = r"(void Run::parse_one_keyword\([^{}]+\)\s*\{)"
         matches = list(re.finditer(pattern, run))
         if len(matches) != 1:

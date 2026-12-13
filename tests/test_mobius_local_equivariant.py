@@ -179,9 +179,8 @@ class MobiusLocalEquivariantTests(unittest.TestCase):
 
             native_model = export_model(restored, run / "mobius.txt")
             text = native_model.read_text()
-            self.assertIn("\nschema 3\n", text)
+            self.assertTrue(text.startswith("mobius 2 Fe C\nints "))
             self.assertIn("\nstate_l_max 3\n", text)
-            self.assertNotIn("\nmessage_mode ", text)
             self.assertEqual(native_model.read_bytes(), (run / "exports" / "mobius.txt").read_bytes())
 
 

@@ -77,7 +77,7 @@ def _invariant_terms(angular):
 
 
 def export_data(model):
-    """Build the native schema without changing model weights, device or dtype."""
+    """Prepare the native export without changing model weights, device or dtype."""
     if any(value.dtype not in (torch.float32, torch.float64)
            for value in model.state_dict().values()):
         raise ValueError("Native Möbius export requires float32 or float64 weights and buffers.")
@@ -115,18 +115,16 @@ def export_data(model):
 
 
 def export_model(model, path):
-    """Write a GPUMD ``mobius1`` model and return the resulting path."""
+    """Write a GPUMD ``mobius`` model and return the resulting path."""
     path = Path(path)
     if path.name == "model":
         path = path.with_name("mobius.txt")
     elif path.name.startswith("model_epoch_"):
         path = path.with_name(path.name.replace("model_", "mobius_", 1) + ".txt")
     ints, reals, tensors = export_data(model)
-    schema = 4 if ints["state_l_max"] > 0 and ints["message_layers"] > 0 else 3
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="\n") as handle:
-        handle.write(f"mobius1 {model.n_elements} {' '.join(model.elements)}\n")
-        handle.write(f"schema {schema}\n")
+        handle.write(f"mobius {model.n_elements} {' '.join(model.elements)}\n")
         handle.write(f"ints {len(ints)}\n")
         for name, value in ints.items():
             handle.write(f"{name} {value}\n")

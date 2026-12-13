@@ -23,11 +23,9 @@ def _model(**changes):
 
 def _read_export(path):
     words = iter(Path(path).read_text().split())
-    assert next(words) == "mobius1"
+    assert next(words) == "mobius"
     count = int(next(words))
     elements = [next(words) for _ in range(count)]
-    assert next(words) == "schema"
-    schema = int(next(words))
     groups = []
     for name, convert in (("ints", int), ("reals", float)):
         assert next(words) == name
@@ -44,7 +42,7 @@ def _read_export(path):
         tensors[name] = torch.tensor([float(next(words)) for _ in range(size)], dtype=torch.float64).reshape(shape)
     assert next(words) == "END"
     assert next(words, None) is None
-    return schema, elements, *groups, tensors
+    return elements, *groups, tensors
 
 
 class NativeExportTests(unittest.TestCase):
@@ -69,8 +67,7 @@ class NativeExportTests(unittest.TestCase):
                         with tempfile.TemporaryDirectory() as directory:
                             path = export_model(model, Path(directory) / "model")
                             self.assertEqual(path.name, "mobius.txt")
-                            schema, elements, ints, reals, tensors = _read_export(path)
-                        self.assertEqual(schema, 4 if order and layers else 3)
+                            elements, ints, reals, tensors = _read_export(path)
                         self.assertEqual(elements, ["Fe", "C"])
                         self.assertEqual(ints["message_layers"], layers)
                         self.assertEqual(ints["state_l_max"], order)
@@ -83,8 +80,7 @@ class NativeExportTests(unittest.TestCase):
                                              (2 * order * channels, model.message_dim + 2 * order * channels))
                             self.assertEqual(tensors[block + "update.0.weight"].shape,
                                              (model.message_dim, model.hidden_dim + order * channels))
-                            self.assertFalse(any(key.startswith((block + "vector_", block + "higher_order_update"))
-                                                 for key in tensors))
+                            self.assertFalse(any(key.startswith(block + "vector_") for key in tensors))
                         for key, value in before.items():
                             torch.testing.assert_close(tensors[key], value.double(), rtol=0, atol=0)
                             torch.testing.assert_close(model.state_dict()[key], value, rtol=0, atol=0)
