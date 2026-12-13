@@ -155,11 +155,11 @@ startup before a rank can skip a collective required by its peers.
 * Distributed runs with atom counts and more than one structure per rank
   balance global batches before calibration. For NCCL graph training, auto
   overlaps the network reduction with descriptor gradients when the startup
-  budget is met, each rank has at most 16 structures per batch, all parameters
-  are trainable FP32, and both force and virial losses are active. The batch
-  cutoff is a heuristic from two A100s on OMat24. At 32 structures per rank
-  the speedup varied by architecture. Set `ddp_graph_overlap = false` for
-  native DDP or `true` to request overlap outside the heuristic. Check
+  budget is met, all parameters are trainable FP32, and both force and
+  virial losses are active. Overlap has no per-rank batch size limit.
+  Larger batches can still reduce the number of full training steps or
+  increase graph memory requirements. Set `ddp_graph_overlap = false` for
+  native DDP or `true` to request overlap explicitly. Check
   `reducer` in `logs/acceleration.json` for the effective choice.
   Gradient accumulation disables capture independently of message fusion.
 * A shape-based estimate accounts for private graph pools, force workspaces

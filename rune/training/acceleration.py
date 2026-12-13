@@ -96,11 +96,8 @@ def _use_overlap(model, config, context, *, enough):
     dtypes = {p.dtype for p in trainable.values()}
     if requested is True:
         return len(dtypes) == 1
-    # In the OMat24 sweep small batches benefited across all four architectures.
-    # At 32 structures per rank the extra work sometimes outweighed the gain.
     return (
         runtime.get("acceleration") == "auto" and enough and context.backend == "nccl"
-        and config["data"]["batch_size"] <= 16
         and dtypes == {torch.float32} and all(p.requires_grad for p in model.parameters())
         and config["loss"]["forces"] > 0 and config["loss"]["virial"] > 0
     )

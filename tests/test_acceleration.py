@@ -149,13 +149,15 @@ class AccelerationTests(unittest.TestCase):
                 plan.configure_data(range(4096), cfg, context)
             return plan.overlap
 
-        self.assertTrue(decide())
-        self.assertFalse(decide("ddp_graph_overlap = false"))
+        for batch in (16, 17, 32, 64, 128):
+            with self.subTest(batch=batch):
+                self.assertTrue(decide(batch=batch))
+                self.assertFalse(decide("ddp_graph_overlap = false", batch=batch))
         self.assertFalse(decide("cuda_graph_buckets = []"))
         self.assertFalse(decide("gradient_accumulation_steps = 2"))
-        self.assertFalse(decide(batch=32))
         self.assertTrue(decide("ddp_graph_overlap = true", batch=32))
         self.assertFalse(decide(completed=499))
+        self.assertFalse(decide('cuda_graph_buckets = "auto"', batch=128, completed=499))
         self.assertFalse(decide(virial=0.0))
         self.model.double()
         self.assertFalse(decide())
