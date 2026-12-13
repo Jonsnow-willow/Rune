@@ -216,7 +216,7 @@ class NativeGPUMDTests(unittest.TestCase):
 
     def test_published_models(self):
         models = Path(__file__).resolve().parents[1] / "models"
-        for name in ("mobius-earth", "mobius-mars", "mobius-moon"):
+        for name in ("mobius-oam-earth", "mobius-oam-mars", "mobius-oam-moon"):
             with self.subTest(model=name):
                 model = load_model(models / name / "model.pt", device="cpu")
                 self.run_model(model.double().eval(), self.small_atoms(), name, steps=3)

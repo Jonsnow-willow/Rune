@@ -14,7 +14,7 @@ from ase.build import bulk
 from rune.potential.plugin import build_calculator
 
 atoms = bulk("Si", "diamond", a=5.43, cubic=True)
-atoms.calc = build_calculator("models/mobius-earth/model.pt", device="cpu")
+atoms.calc = build_calculator("models/mobius-oam-earth/model.pt", device="cpu")
 
 energy = atoms.get_potential_energy()
 forces = atoms.get_forces()
@@ -39,7 +39,7 @@ from rune.potential.plugin import build_calculator
 
 atoms = molecule("H2O")
 atoms.calc = build_calculator(
-    "models/mobius-earth/model.pt", device="cpu", compute_stress=False,
+    "models/mobius-oam-earth/model.pt", device="cpu", compute_stress=False,
 )
 print(atoms.get_potential_energy())
 print(atoms.get_forces())
@@ -70,7 +70,7 @@ from rune.potential.plugin import build_calculator
 
 atoms = bulk("Si", "diamond", a=5.43, cubic=True).repeat((2, 2, 2))
 atoms.calc = build_calculator(
-    "models/mobius-mars/model.pt",
+    "models/mobius-oam-mars/model.pt",
     device="cuda",
     skin=0.3,
     prefetch_forces=True,
@@ -120,7 +120,7 @@ measure inference, since ASE returns cached properties for an unchanged frame.
 ```python
 from rune.potential.plugin import load_model
 
-model = load_model("models/mobius-mars/model.pt", device="cpu")
+model = load_model("models/mobius-oam-mars/model.pt", device="cpu")
 print(model.params)
 ```
 

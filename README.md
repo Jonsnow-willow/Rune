@@ -33,22 +33,22 @@ See [environment setup](docs/installation.md) for Windows and CUDA details.
 
 ## Möbius-OAM models
 
-[Earth](models/mobius-earth/README.md), [Mars](models/mobius-mars/README.md)
-and [Moon](models/mobius-moon/README.md) cover 89 elements.
+[Earth](models/mobius-oam-earth/README.md), [Mars](models/mobius-oam-mars/README.md)
+and [Moon](models/mobius-oam-moon/README.md) cover 89 elements.
 The [model catalog](models/README.md) compares their architectures,
 Matbench Discovery scores and GPUMD support, and links to weights and recipes.
 
 ## Use a trained model
 
 This example evaluates a silicon cell with Earth. To try Mars or Moon,
-change the model directory to `mobius-mars` or `mobius-moon`.
+change the model directory to `mobius-oam-mars` or `mobius-oam-moon`.
 
 ```python
 from ase.build import bulk
 from rune.potential.plugin import build_calculator
 
 atoms = bulk("Si", "diamond", a=5.43, cubic=True)
-atoms.calc = build_calculator("models/mobius-earth/model.pt", device="cpu")
+atoms.calc = build_calculator("models/mobius-oam-earth/model.pt", device="cpu")
 
 print("Energy (eV):", atoms.get_potential_energy())
 print("Forces (eV/Å):", atoms.get_forces())
@@ -89,7 +89,7 @@ Export a trained model or checkpoint to `mobius.txt`.
 ```python
 from rune.potential.plugin import load_model, export_model
 
-model = load_model("models/mobius-earth/model.pt", device="cpu")
+model = load_model("models/mobius-oam-earth/model.pt", device="cpu")
 export_model(model, "runs/gpumd/mobius.txt")
 ```
 

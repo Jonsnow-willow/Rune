@@ -14,15 +14,15 @@ from rune.potential import plugin
 _MODELS = Path(__file__).resolve().parents[1] / "models"
 
 _ARCHITECTURES = {
-    "mobius-earth": (0, 0),
-    "mobius-mars": (4, 0),
-    "mobius-moon": (0, 2),
+    "mobius-oam-earth": (0, 0),
+    "mobius-oam-mars": (4, 0),
+    "mobius-oam-moon": (0, 2),
 }
 
 # CPU ASE predictions for the published weights promoted to FP64.
 # Stress uses ASE Voigt order (xx, yy, zz, yz, xz, xy).
 _REFERENCE = {
-    "mobius-earth": {
+    "mobius-oam-earth": {
         "energy": -17.2412151743798,
         "forces": [
             [0.35377347626472, 1.57151161691046, 0.49894619637713],
@@ -34,7 +34,7 @@ _REFERENCE = {
             0.00017495782173, -0.00322602247713, 0.01772104153515,
         ],
     },
-    "mobius-mars": {
+    "mobius-oam-mars": {
         "energy": -17.21818498047417,
         "forces": [
             [0.32666693314916, 1.69580592994506, 0.39783991009623],
@@ -46,7 +46,7 @@ _REFERENCE = {
             -0.00122931408129, -0.00428729977532, 0.00847498655453,
         ],
     },
-    "mobius-moon": {
+    "mobius-oam-moon": {
         "energy": -17.076175222573625,
         "forces": [
             [0.53979853986651, 1.63873987455010, 0.38265361850979],

@@ -6,9 +6,9 @@ FP32 weights for ASE inference, fine-tuning and [GPUMD export](../docs/deploymen
 
 | Model | Architecture | Parameters | GPUMD heat current | Weights |
 |---|---|---:|:---:|---|
-| [Earth](mobius-earth/README.md) | Local invariant descriptors | 3,802,507 | Yes | [model.pt](mobius-earth/model.pt) |
-| [Mars](mobius-mars/README.md) | Local angular states up to order 4 | 3,877,835 | No | [model.pt](mobius-mars/model.pt) |
-| [Moon](mobius-moon/README.md) | Two message layers with transient vectors | 4,444,795 | No | [model.pt](mobius-moon/model.pt) |
+| [Earth](mobius-oam-earth/README.md) | Local invariant descriptors | 3,802,507 | Yes | [model.pt](mobius-oam-earth/model.pt) |
+| [Mars](mobius-oam-mars/README.md) | Local angular states up to order 4 | 3,877,835 | No | [model.pt](mobius-oam-mars/model.pt) |
+| [Moon](mobius-oam-moon/README.md) | Two message layers with transient vectors | 4,444,795 | No | [model.pt](mobius-oam-moon/model.pt) |
 
 ## Matbench Discovery
 
@@ -37,7 +37,7 @@ from rune.potential.plugin import build_calculator
 
 atoms = bulk("Si", "diamond", a=5.43, cubic=True)
 for name in ("earth", "mars", "moon"):
-    atoms.calc = build_calculator(f"models/mobius-{name}/model.pt", device="cpu")
+    atoms.calc = build_calculator(f"models/mobius-oam-{name}/model.pt", device="cpu")
     print(name, atoms.get_potential_energy(), atoms.get_forces(), atoms.get_stress())
 ```
 

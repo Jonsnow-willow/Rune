@@ -22,7 +22,7 @@ python - <<'PY'
 from rune.potential.plugin import load_model, export_model
 
 for name in ("earth", "mars", "moon"):
-    model = load_model(f"models/mobius-{name}/model.pt", device="cpu")
+    model = load_model(f"models/mobius-oam-{name}/model.pt", device="cpu")
     export_model(model, f"runs/gpumd/{name}/mobius.txt")
 PY
 ```
@@ -80,7 +80,7 @@ With `GPUMD_MOBIUS` disabled, the native evaluator is not compiled.
 
 Place `model.xyz` and `run.in` beside the exported `mobius.txt`. For Earth
 or Mars, use `runs/gpumd/earth/` or `runs/gpumd/mars/`. The example below
-shows the layout for [Moon](../models/mobius-moon/README.md).
+shows the layout for [Moon](../models/mobius-oam-moon/README.md).
 
 ```text
 runs/gpumd/moon/
