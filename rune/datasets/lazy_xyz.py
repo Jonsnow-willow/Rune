@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import errno
 import hashlib
+import io
 import mmap
+import os
 import shlex
 from pathlib import Path
 from typing import Any
@@ -28,6 +31,7 @@ class LazyDataset(Dataset):
     ):
         self._file = None
         self.mmap_xyz = mmap_xyz
+        self.pread_xyz = False
         self.xyz_path = Path(xyz_path)
         self.model_params = model_params
         self.require_forces = require_forces
@@ -55,7 +59,11 @@ class LazyDataset(Dataset):
         return int(len(self.offsets))
 
     def __getitem__(self, idx):
-        frame = self._read_frame(int(self.offsets[idx]))
+        offset = int(self.offsets[idx])
+        length = 0
+        if self.pread_xyz and 0 <= idx < len(self.offsets) - 1:
+            length = int(self.offsets[idx + 1]) - offset
+        frame = self._read_frame(offset, length)
         return self._build_sample(frame)
 
     def __getstate__(self):
@@ -90,11 +98,33 @@ class LazyDataset(Dataset):
                             pass  # Read-ahead hints are optional.
             else:
                 self._file = stream
+                if self.pread_xyz and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_RANDOM"):
+                    try:
+                        os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_RANDOM)
+                    except OSError:
+                        pass  # Advisory only, independent of pread support.
         return self._file
 
-    def _read_frame(self, offset: int) -> dict[str, Any]:
+    def _frame_stream(self, offset: int, length: int):
         f = self._get_file()
+        # On network filesystems a buffered readline can fetch a large block
+        # for every random frame. Bound the read by the next indexed offset.
+        if 0 < length <= 1024 * 1024:
+            try:
+                raw = os.pread(f.fileno(), length, offset)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.ESPIPE):
+                    raise
+                self.pread_xyz = False
+            else:
+                if len(raw) == length:
+                    return io.BytesIO(raw)
+        # Missing end offset, large frame, short read or unsupported filesystem.
         f.seek(offset)
+        return f
+
+    def _read_frame(self, offset: int, length: int = 0) -> dict[str, Any]:
+        f = self._frame_stream(offset, length)
         n_atoms = int(f.readline().strip())
         comment = f.readline().decode("utf-8").strip()
         metadata = _parse_comment(comment)

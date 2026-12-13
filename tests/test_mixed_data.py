@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import errno
 import mmap
+import os
 import pickle
 import tempfile
 import unittest
@@ -83,6 +85,51 @@ class MixedDataTests(unittest.TestCase):
             torch.testing.assert_close(clone[0], ordinary[0], atol=0, rtol=0)
         clone.close()
         self.assertIsNone(clone._file)
+
+    @unittest.skipUnless(hasattr(os, "pread"), "requires positional reads")
+    def test_indexed_reads_use_frame_boundaries_and_preserve_samples(self):
+        cfg = self.config(lazy_threshold_mb=0, test_file="first/train.xyz")
+        cfg["runtime"]["acceleration"] = "auto"
+        plan = Mock()
+        plan.configure_data.return_value = plan.configure_buckets.return_value = ()
+        train, valid = build_dataloaders(self.path, cfg, self.params, acceleration=plan)
+        source = train.dataset.datasets[0]
+        ordinary = valid.dataset
+        self.addCleanup(source.close)
+        self.addCleanup(ordinary.close)
+        self.assertTrue(source.pread_xyz)
+        self.assertFalse(ordinary.pread_xyz)
+        with patch("os.pread", wraps=os.pread) as read:
+            for i in (2, 0, 3, 2, 5, -1):
+                torch.testing.assert_close(source[i], ordinary[i], atol=0, rtol=0)
+            expected = [
+                (int(source.offsets[i+1] - source.offsets[i]), int(source.offsets[i]))
+                for i in (2, 0, 3, 2)
+            ]
+            self.assertEqual([call.args[1:] for call in read.call_args_list], expected)
+        clone = pickle.loads(pickle.dumps(source))
+        self.addCleanup(clone.close)
+        self.assertIsNone(clone._file)
+        with patch("os.pread", return_value=b"1\n"):
+            torch.testing.assert_close(clone[1], ordinary[1], atol=0, rtol=0)
+        with patch("os.pread", side_effect=OSError(errno.EIO, "device error")):
+            with self.assertRaises(OSError):
+                clone[1]
+        with patch("os.pread", side_effect=OSError(errno.EINVAL, "unsupported")) as read:
+            for i in (3, 1):
+                torch.testing.assert_close(clone[i], ordinary[i], atol=0, rtol=0)
+            read.assert_called_once()
+            self.assertFalse(clone.pread_xyz)
+
+    def test_indexed_reads_are_limited_to_large_shuffled_unmapped_training(self):
+        plan = Mock()
+        plan.configure_data.return_value = plan.configure_buckets.return_value = ()
+        for change in (dict(shuffle=False), dict(frame_stride=2),
+                       dict(mmap_xyz=True), dict(lazy_threshold_mb=512)):
+            config = self.config(**{"lazy_threshold_mb": 0, **change})
+            config["runtime"]["acceleration"] = "auto"
+            train, _ = build_dataloaders(self.path, config, self.params, acceleration=plan)
+            self.assertFalse(any(ds.pread_xyz for ds in train.dataset.datasets))
 
     def test_graph_training_disables_only_train_pinning(self):
         context = DistributedContext(0, 0, 1, "nccl", torch.device("cuda"))

@@ -253,6 +253,15 @@ and labels, and uses buffered reads if mapping fails. Leave files in place
 and unchanged until all workers exit. Benchmark the option on the target
 filesystem, since page caching and remote storage affect its performance.
 
+For unmapped shuffled lazy XYZ training with `frame_stride = 1`, automatic
+acceleration uses `pread` where available on files at least `lazy_threshold_mb`
+in size. The next indexed offset bounds each read, avoiding unnecessary
+read-ahead on shared storage. The final frame, spans above 1 MiB and short
+reads use the ordinary reader. Unsupported positional reads select that
+reader for subsequent frames in the worker. Other I/O errors propagate.
+`logs/acceleration.json` records whether the planner selected `pread_xyz`
+for at least one source. Validation and sequential reads are unchanged.
+
 When at least one graph bucket is selected, the training loader uses ordinary
 host memory throughout. This avoids background pinned allocations during
 capture. RUNE logs a notice if `data.pin_memory = true` was requested.

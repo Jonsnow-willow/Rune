@@ -280,6 +280,10 @@ class AccelerationPlan:
         descriptor = getattr(getattr(model, "descriptor", None), "angular", None)
         self.report.update(
             buckets=self.buckets, pin_memory=loader.pin_memory,
+            pread_xyz=any(
+                getattr(d, "pread_xyz", False)
+                for d in getattr(loader.dataset, "datasets", [loader.dataset])
+            ),
             compact_edges=bool(self.buckets and all(
                 getattr(d, "compact_edges", False)
                 for d in getattr(loader.dataset, "datasets", [loader.dataset])

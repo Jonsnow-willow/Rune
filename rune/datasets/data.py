@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import partial
+import os
 from pathlib import Path
 
 from torch.utils.data import ConcatDataset, DataLoader, Sampler
@@ -40,12 +41,18 @@ def build_dataloaders(
     if acceleration is not None:
         # Calibration must simulate the same sampling policy as training.
         graph_buckets = acceleration.configure_data(train_dataset, config, context)
+        data = config["data"]
         for source in sources:
             if isinstance(source, LazyDataset):
                 # A probe may have opened a reader. Workers must reopen it
                 # independently even if calibration uses a cached plan.
                 source.close()
-                source.mmap_xyz = config["data"].get("mmap_xyz", False)
+                source.mmap_xyz = data.get("mmap_xyz", False)
+                source.pread_xyz = (
+                    config["runtime"].get("acceleration") == "auto" and not source.mmap_xyz
+                    and data["shuffle"] and data["frame_stride"] == 1 and hasattr(os, "pread")
+                    and source.xyz_path.stat().st_size >= data["lazy_threshold_mb"] * 1024**2
+                )
     data = config["data"]
     if graph_buckets == "auto":
         graph_buckets = automatic_buckets(
