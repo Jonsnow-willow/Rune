@@ -133,12 +133,8 @@ class AccelerationPlan:
             remaining_epochs=remaining, full_batches=full_batches,
             torch_version=str(torch.__version__),
         )
-        if self.mode == "off" or not remaining:
-            self.report.update(balance_batches=False, mmap_xyz=False)
-            if mobius:
-                set_fusion(self.model, messages=False, descriptors=False)
-            return ()
-        if self.auto:
+        enough = eligible = False
+        if self.auto and remaining:
             if "balance_batches" not in data:
                 data["balance_batches"] = (
                     mobius and context.is_distributed and data["batch_size"] > 1
@@ -161,21 +157,36 @@ class AccelerationPlan:
                 and not torch.are_deterministic_algorithms_enabled()
             )
             runtime.setdefault("cuda_graph_buckets", "auto" if enough else [])
+        if remaining and self.mode != "off":
             self.overlap = _use_overlap(self.model, config, context, enough=enough)
-            if context.is_distributed:
-                # Check the decisions before any conditional calibration or
-                # preflight collective. A local fallback must not strand peers.
-                settings = (
-                    len(dataset), remaining, data["batch_size"], data["balance_batches"],
-                    data["shuffle"], runtime["seed"], runtime["cuda_graph_buckets"],
-                    runtime["gradient_accumulation_steps"], runtime.get("triton_messages"),
-                    runtime.get("triton_descriptors"), self.overlap, enough,
-                )
-                gathered = [None] * context.world_size
-                dist.all_gather_object(gathered, (settings, eligible))
-                if any(other != settings for other, _ in gathered):
-                    raise ValueError("Ranks disagree on training data length or acceleration settings.")
-                eligible = all(allowed for _, allowed in gathered)
+        if context.is_distributed:
+            # Off, legacy and completed ranks must enter the same first collective.
+            # Otherwise a peer may wait forever in preflight or graph calibration.
+            layout = tuple(
+                (name, tuple(p.shape), p.dtype, p.requires_grad)
+                for name, p in self.model.named_parameters()
+            )
+            settings = (
+                self.mode, self.completed_epochs, remaining, self.plugin.get("reference"),
+                len(dataset), data["batch_size"], data.get("balance_batches"),
+                data["shuffle"], runtime["seed"], runtime.get("cuda_graph_buckets"),
+                runtime["cuda_graph_max_buckets"], runtime["cuda_graph_sample_size"],
+                runtime["gradient_accumulation_steps"], runtime.get("triton_messages"),
+                runtime.get("triton_descriptors"), self.overlap, enough,
+                runtime["compute_descriptor_scaler_once"], runtime["descriptor_scaler_max_batches"],
+                config["loss"], layout,
+            )
+            gathered = [None] * context.world_size
+            dist.all_gather_object(gathered, (settings, eligible))
+            if any(other != settings for other, _ in gathered):
+                raise ValueError("Ranks disagree on data, loss, parameter layout or acceleration settings.")
+            eligible = all(allowed for _, allowed in gathered)
+        if self.mode == "off" or not remaining:
+            self.report.update(balance_batches=False, mmap_xyz=False)
+            if mobius:
+                set_fusion(self.model, messages=False, descriptors=False)
+            return ()
+        if self.auto:
             if eligible:
                 self._preflight(config, context, enough)
             else:
@@ -187,7 +198,6 @@ class AccelerationPlan:
                 runtime.update(triton_messages=False, triton_descriptors=False)
         else:
             # Preserve the explicit switches of existing configurations.
-            self.overlap = _use_overlap(self.model, config, context, enough=False)
             for target in ("messages", "descriptors"):
                 if runtime.get(f"triton_{target}", False):
                     enable = getattr(self.model, f"enable_triton_{target}", None)

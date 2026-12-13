@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -15,6 +17,7 @@ from rune.cli.run import load_config
 from rune.datasets.buckets import pack_graph_batch
 from rune.datasets.dataset import collate_fn
 from rune.training.graph_overlap import OverlapGraphCache
+from rune.training.potential import GradientTrainer
 from test_mobius_equivariant import _batch, _geometry_reference, _model
 
 
@@ -98,6 +101,20 @@ def _worker(rank, rendezvous):
 
 
 class OverlapTests(unittest.TestCase):
+    def test_split_label_counts_without_pinned_storage(self):
+        _, cache = _model_and_cache("cpu")
+        batch = dict(
+            energy=torch.zeros(2), is_energy=torch.tensor([False, True]),
+            forces=torch.zeros(12, 3), num_real_atoms=7,
+            virial=torch.zeros(2, 9), is_virial=torch.tensor([True, True]),
+        )
+        peer = torch.tensor([2., 6., 0.])
+        ctx = SimpleNamespace(all_reduce_sum=lambda values: values.add_(peer))
+        trainer = SimpleNamespace(graphs=cache, device="cpu", context=ctx)
+        with patch.object(torch, "tensor", side_effect=AssertionError("unexpected host tensor")):
+            counts = GradientTrainer._global_loss_counts(trainer, [batch])
+        torch.testing.assert_close(counts, torch.tensor([3., 27., 12.]))
+
     @unittest.skipUnless(
         dist.is_available() and dist.is_gloo_available(), "requires Gloo"
     )

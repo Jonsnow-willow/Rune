@@ -558,10 +558,11 @@ class GradientTrainer:
             for index, count in enumerate(batch_counts):
                 local_counts[index] += count
         if isinstance(self.graphs, OverlapGraphCache):
-            # Avoid a blocking host-to-device copy at each step. The count
-            # reduction and the next graph consume this on the same stream.
-            counts = torch.tensor(local_counts, dtype=torch.float32, pin_memory=True)
-            counts = counts.to(self.device, non_blocking=True)
+            # Pass the three host scalars as kernel arguments on the current
+            # stream. This avoids both a blocking copy and a pinned allocation.
+            counts = torch.empty(3, device=self.device, dtype=torch.float32)
+            for dst, value in zip(counts.unbind(), local_counts):
+                dst.fill_(value)
         else:
             counts = torch.tensor(local_counts, device=self.device, dtype=torch.float32)
         self.context.all_reduce_sum(counts)

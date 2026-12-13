@@ -134,6 +134,9 @@ With `"auto"`, explicit options take precedence over the startup heuristics.
 For example, `triton_messages = false` disables message fusion alone and
 `cuda_graph_buckets = []` disables capture. Explicit requests remain subject to
 device, model and memory checks. Use the same configuration on every rank.
+Before calibration, all ranks compare the training mode, epoch range, data
+length, loss weights, parameter layout and graph settings. Conflicts abort
+startup before a rank can skip a collective required by its peers.
 
 * The trainer estimates full batches per rank from the actual dataset,
   world size and remaining epochs. To amortize startup, it initially budgets
@@ -330,7 +333,9 @@ The trainer replaces the native per-step reducer with two fixed all-reduces.
 Network gradients start reducing while a second local graph propagates
 the per-edge gradients into the two coefficient tables. Eager fallback
 ranks issue the same two collectives in the same order. Both reductions
-finish before gradient clipping and the optimizer update. The extra graph
+finish before gradient clipping and the optimizer update. The split reducer
+fills the three label counts on the device so it needs no pinned host
+allocation for normalization. The extra graph
 and flat buffers consume memory per bucket. The normal reducer is used
 when the option is off or its prerequisites are missing.
 

@@ -103,11 +103,26 @@ class AccelerationTests(unittest.TestCase):
         self.assertTrue(cfg["runtime"]["triton_descriptors"])
 
     def test_mismatched_rank_plans_rejected_before_calibration(self):
-        def inconsistent(gathered, local):
-            gathered[:] = [local, ((), False)]
+        context = DistributedContext(0, 0, 2, "gloo", torch.device("cpu"))
+        peer = []
 
-        with patch.object(policy.dist, "all_gather_object", side_effect=inconsistent):
-            context = DistributedContext(0, 0, 2, "gloo", torch.device("cpu"))
+        def gather(gathered, local):
+            if not peer:
+                peer.append(local)
+            gathered[:] = [local, peer[0]]
+
+        with patch.object(policy.dist, "all_gather_object", side_effect=gather):
+            self.plan().configure_data(range(8), self.config(), context)
+            changed = self.config()
+            changed["loss"]["virial"] *= 2
+            for options, completed, size in (
+                (self.config(), 0, 9), (self.config(), 500, 8),
+                (self.config('[runtime]\nacceleration = "off"'), 0, 8),
+                (self.config(""), 0, 8), (changed, 0, 8),
+            ):
+                with self.assertRaisesRegex(ValueError, "Ranks disagree"):
+                    self.plan(completed).configure_data(range(size), options, context)
+            self.model.float()
             with self.assertRaisesRegex(ValueError, "Ranks disagree"):
                 self.plan().configure_data(range(8), self.config(), context)
 
