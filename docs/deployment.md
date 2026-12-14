@@ -76,6 +76,35 @@ cmake --build runs/GPUMD/build-mobius --target gpumd -j 4
 Set `CMAKE_CUDA_ARCHITECTURES` to match your GPU.
 With `GPUMD_MOBIUS` disabled, the native evaluator is not compiled.
 
+### Single-precision evaluation
+
+The evaluator defaults to FP64. Add `-DGPUMD_MOBIUS_FP32=ON` to the CMake
+configure step to evaluate the model math in single precision, which is several
+times faster on GPUs whose FP32 throughput far exceeds FP64:
+
+```bash
+cmake -S runs/GPUMD -B runs/GPUMD/build-mobius-fp32 \
+  -DGPUMD_MOBIUS=ON -DGPUMD_MOBIUS_FP32=ON -DCMAKE_CUDA_ARCHITECTURES=80
+cmake --build runs/GPUMD/build-mobius-fp32 --target gpumd -j 4
+```
+
+The option is a compile-time switch, so FP64 and FP32 come from separate build
+directories; the `makefile_mobius` route stays FP64. The startup line reports
+the selected precision (`Möbius native CUDA: ... (single precision).` or
+`... (double precision).`). What stays double in both builds:
+
+- model-file parsing and tensor loading;
+- position handling, edge geometry and neighbor construction;
+- the ZBL per-edge arithmetic;
+- the reductions into GPUMD's double outputs. Per-edge force and virial
+  contributions are computed in the working precision and widened before
+  accumulation, and the per-atom energy reduction accumulates in double.
+
+Energies, forces and virials therefore differ from the FP64 build at FP32
+round-off level; the published Earth, Mars and Moon checkpoints on a 128-atom
+rattled Si cell agree with the FP64 build to within 3e-8 relative in total
+energy, 4.1e-6 eV/Å in forces and 3.3e-6 eV in per-atom virial.
+
 ## Run a simulation
 
 Place `model.xyz` and `run.in` beside the exported `mobius.txt`. For Earth
@@ -126,3 +155,7 @@ architectures and compare each saved frame against FP64 RUNE. They check
 per-atom energies, forces and all nine components of the total virial after
 accounting for the transposed virial convention. Absolute and relative
 tolerances are both `2e-9` for the native comparisons.
+
+To run the FP32 integration checks as well, build a second executable with
+`-DGPUMD_MOBIUS_FP32=ON` and export `RUNE_GPUMD_FP32_BINARY` alongside
+`RUNE_GPUMD_BINARY`.
