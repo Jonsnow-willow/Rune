@@ -170,7 +170,8 @@ save_every = {save_every}
                     cfg = path / "rune.toml"
                     text = cfg.read_text().replace(
                         "[data]",
-                        '[data]\nnum_workers = 1\nshuffle = true\ntest_file = "train.xyz"',
+                        '[data]\nnum_workers = 1\nmultiprocessing_context = "spawn"\n'
+                        'shuffle = true\ntest_file = "train.xyz"',
                     )
                     cfg.write_text(text + f'acceleration = "{mode}"\n')
                 self.train(original)

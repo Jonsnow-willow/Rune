@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import copy
 from importlib import import_module
+import multiprocessing
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping
@@ -25,6 +26,7 @@ _SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "data_format": "auto",
         "batch_size": 5,
         "num_workers": 0,
+        "multiprocessing_context": "auto",
         "pin_memory": "auto",
         "persistent_workers": "auto",
         "prefetch_factor": 2,
@@ -267,6 +269,19 @@ def _check_config(config: Mapping[str, Any]) -> None:
     if type(data.get("balance_batches", False)) is not bool:
         raise ValueError("data.balance_batches must be true or false.")
     _check_nonnegative_int(data, "num_workers")
+    method = data["multiprocessing_context"]
+    if method not in ("auto", "spawn", "forkserver", "fork"):
+        raise ValueError(
+            'data.multiprocessing_context must be "auto", "spawn", "forkserver" or "fork".'
+        )
+    if (
+        data["num_workers"] > 0
+        and method != "auto"
+        and method not in multiprocessing.get_all_start_methods()
+    ):
+        raise ValueError(
+            f"data.multiprocessing_context={method!r} is unavailable on this platform."
+        )
     _check_positive_int(data, "frame_stride")
     if data["data_format"] not in {"auto", "eager", "lazy_xyz"}:
         raise ValueError("data.data_format must be auto, eager, or lazy_xyz.")

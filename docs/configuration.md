@@ -99,7 +99,7 @@ handled by the training workflow. Omitted settings use the listed defaults.
 | --- | --- |
 | `data` | `train_file = "train.xyz"`, optional `test_file`, `batch_size = 5`, `num_workers = 0`, `shuffle = true` |
 | `data` loading | `data_format = "auto"` (`eager` and `lazy_xyz` also supported), `lazy_threshold_mb = 512`, `frame_stride = 1`, optional `max_train_frames` / `max_test_frames` |
-| `data` workers | `pin_memory = "auto"`, `persistent_workers = "auto"`, `prefetch_factor = 2` |
+| `data` workers | `multiprocessing_context = "auto"`, `pin_memory = "auto"`, `persistent_workers = "auto"`, `prefetch_factor = 2` |
 | `data` indexing | `index_dir = ".rune_index"`, `cache_index = true`, `mmap_xyz = false` |
 | `optimizer` | AdamW: `epochs = 500`, `learning_rate = 0.001`, `weight_decay = 0.0001`, `beta1 = 0.9`, `beta2 = 0.999`, `eps = 1e-8` |
 | `loss` | `energy = 1.0`, `forces = 1.0`, `virial = 0.1` |
@@ -115,6 +115,19 @@ handled by the training workflow. Omitted settings use the listed defaults.
 `train_file` may be a list. `train_repeats` supplies one positive integer per
 training source; omission means one copy of each. The test dataset is a single
 file and is not repeated. See [mixed data](training.md#mixed-training-data).
+
+### DataLoader workers
+
+With `num_workers > 0`, `[data]` defaults to `multiprocessing_context = "auto"`.
+Training and validation use `spawn` on CUDA and the Python default on CPU,
+regardless of `runtime.acceleration`. With `num_workers = 0`, Rune starts no
+workers and ignores the start method.
+
+To select a method explicitly, set `multiprocessing_context` to `"spawn"`,
+`"forkserver"` or `"fork"` if supported by your platform. Avoid `fork` after
+CUDA or NCCL initialization. With `spawn` or `forkserver`, guard the training
+entry point in custom Python scripts with `if __name__ == "__main__":`.
+Large in-memory dataset indices may be copied into each worker.
 
 ### Automatic training acceleration
 
