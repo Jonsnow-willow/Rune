@@ -2,7 +2,7 @@
 
 [Documentation](README.md) · [Inference with ASE](inference.md)
 
-To run [Earth, Mars or Moon](../models/README.md) in GPUMD, export the
+To run [Earth, Mars, Moon or Titan](../models/README.md) in GPUMD, export the
 RUNE `.pt` weights to `mobius.txt`, compile GPUMD with the Möbius CUDA
 adapter and prepare the simulation inputs.
 
@@ -21,7 +21,7 @@ For your own model, pass the path to its training checkpoint to `load_model`.
 python - <<'PY'
 from rune.potential.plugin import load_model, export_model
 
-for name in ("earth", "mars", "moon"):
+for name in ("earth", "mars", "moon", "titan"):
     model = load_model(f"models/mobius-oam-{name}/model.pt", device="cpu")
     export_model(model, f"runs/gpumd/{name}/mobius.txt")
 PY
@@ -32,12 +32,12 @@ model order. The `ints`, `reals` and `tensors` sections follow, each with an
 entry count. The file ends with `END`. The evaluator selects the architecture
 from two integer fields and checks the corresponding weights.
 
-| Model | `state_l_max` | `message_layers` | Weight source |
+| Model | `state_l_max` | `message_layers` | Export directory |
 |---|---:|---:|---|
-| Earth | 0 | 0 | Published model |
-| Mars | 4 | 0 | Published model |
-| Moon | 0 | 2 | Published model |
-| Titan | 4 | 2 | Training checkpoint |
+| Earth | 0 | 0 | `runs/gpumd/earth/` |
+| Mars | 4 | 0 | `runs/gpumd/mars/` |
+| Moon | 0 | 2 | `runs/gpumd/moon/` |
+| Titan | 4 | 2 | `runs/gpumd/titan/` |
 
 Use the exporter and native adapter from the same RUNE checkout. When updating
 a deployment, regenerate `mobius.txt` from the checkpoint and rebuild GPUMD in
@@ -78,9 +78,9 @@ With `GPUMD_MOBIUS` disabled, the native evaluator is not compiled.
 
 ## Run a simulation
 
-Place `model.xyz` and `run.in` beside the exported `mobius.txt`. For Earth
-or Mars, use `runs/gpumd/earth/` or `runs/gpumd/mars/`. The example below
-shows the layout for [Moon](../models/mobius-oam-moon/README.md).
+Place `model.xyz` and `run.in` beside the exported `mobius.txt` in the
+directory for your model. The example below shows the layout for
+[Moon](../models/mobius-oam-moon/README.md).
 
 ```text
 runs/gpumd/moon/
