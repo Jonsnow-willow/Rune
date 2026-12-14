@@ -9,6 +9,7 @@ from ase.data import atomic_numbers
 from .architecture import validate_interaction_params
 from .descriptor import Descriptor
 from .equivariant import DirectionEncoder, LocalEquivariantUpdate
+from .fusion import configure_messages, kernel_report
 from .layers import ElementwiseLinearHead, RMSNorm, ResidualBlock
 from .message import AngularStateMessageBlock, MessageBlock
 from .zbl import ZBLRepulsion
@@ -266,22 +267,11 @@ class Mobius(nn.Module):
 
     def enable_triton_messages(self, enabled: bool = True) -> bool:
         """Opt into the CUDA kernels without changing model or checkpoint state."""
-        supported = enabled and bool(self.message_layers) and self._supports_triton()
-        active = False
-        for block in self.message_blocks:
-            block.fuse_scalar = supported and block.group_width == 32
-            block.fuse_angular = supported and block.angular_channels == 32 and (
-                isinstance(block, MessageBlock) or block.l_max <= 4
-            )
-            active |= block.fuse_scalar or block.fuse_angular
-        self.descriptor.angular.compact_messages = active
-        # Restore every dependent fast path if preflight rejects message fusion.
-        for layer in self.modules():
-            if isinstance(layer, RMSNorm):
-                layer.fused = (
-                    active and not self.uses_angular_state and layer.dimension in (64, 128, 256)
-                )
-        return active
+        return configure_messages(self, enabled and self._supports_triton())
+
+    def triton_plan(self) -> dict:
+        """Report selected implementations for the current train or eval mode."""
+        return kernel_report(self)
 
     def encode(
         self,

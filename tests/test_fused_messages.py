@@ -20,14 +20,14 @@ def _transport(mixed, basis, transport, injection, center, neighbor):
 
 
 def _scalar(values, gates, center, neighbor):
-    grouped = values[neighbor].reshape(*gates.shape, -1)
+    grouped = values[neighbor].reshape(*gates.shape, values.shape[1] // gates.shape[1])
     message = (grouped * gates[..., None]).flatten(1)
     return torch.zeros_like(values).index_add(0, center, message)
 
 
 def _vector(source, gates, unit, center, neighbor):
     values = (source[neighbor] * gates)[..., None] * unit[:, None]
-    result = source.new_zeros((source.shape[0], 32, 3))
+    result = source.new_zeros((source.shape[0], source.shape[1], 3))
     return result.index_add(0, center, values).transpose(1, 2)
 
 
@@ -38,40 +38,49 @@ def _cases(dtype, *, numerical=False):
     from rune.potential._triton_vector import vector_message
 
     rng = torch.Generator(device="cuda").manual_seed(20261212)
-    n, e = (3, 5) if numerical else (8, 37)
-    # Duplicate pairs and self-images, a partial edge tile and an isolated atom.
-    edge = torch.arange(e, device="cuda", dtype=torch.long)
-    center = edge % (n - 1)
-    neighbor = (3 * edge + 1 + (edge // (n - 1)) % 3) % (n - 1)
+    n = 3 if numerical else 8
 
     def rand(*shape):
         return torch.randn(
             *shape, device="cuda", dtype=dtype, generator=rng, requires_grad=True
         )
 
-    for k in (3,) if numerical else (3, 5, 7, 9):
-        state, basis = rand(n, 32, k), rand(e, k)
-        yield probes, _probes, k, (state, basis), center, neighbor
+    # Exercise the full set of orders at the three reference widths and a
+    # single order elsewhere to bound the number of cold Triton compilations.
+    if numerical:
+        cases = [(15, 5), (32, 5)]
+    else:
+        widths = (1, 8, 16, 24, 31, 32, 33, 48, 64, 65, 96, 128)
+        cases = [(7, 0), (63, 1)] + [(c, 37) for c in widths]
+    for c, e in cases:
+        # Duplicate pairs and self-images, an incomplete edge tile, an isolated
+        # atom and both index sizes. Odd widths also exercise unaligned rows.
+        edge = torch.arange(e, device="cuda", dtype=torch.int32 if c % 2 else torch.int64)
+        center = edge % (n - 1)
+        neighbor = (3 * edge + 1 + (edge // (n - 1)) % 3) % (n - 1)
+        orders = (3,) if c == 32 else (9,)
+        if not numerical and c in (32, 48, 64):
+            orders = (3, 5, 7, 9)
+        for k in orders:
+            state, basis = rand(n, c, k), rand(e, k)
+            gates = rand(e, c), rand(e, c)
+            if c == 65:
+                # Real layers split the basis and gates into views per order.
+                basis = rand(e, k + 1)[:, 1:]
+                gates = rand(e, 2 * c).split(c, dim=-1)
+            yield probes, _probes, k, (state, basis), center, neighbor
+            yield transport, _transport, k, (state, basis, *gates), center, neighbor
+        yield scalar_message, _scalar, None, (rand(n, 8 * c), rand(e, 8)), center, neighbor
         yield (
-            transport,
-            _transport,
-            k,
-            (state, basis, rand(e, 32), rand(e, 32)),
-            center,
-            neighbor,
+            vector_message, _vector, 3,
+            (rand(n, c), rand(e, c), rand(e, 3)), center, neighbor,
         )
-    yield scalar_message, _scalar, None, (rand(n, 256), rand(e, 8)), center, neighbor
-    yield (
-        vector_message,
-        _vector,
-        3,
-        (rand(n, 32), rand(e, 32), rand(e, 3)),
-        center,
-        neighbor,
-    )
 
 
 def _strided_like(x, rng):
+    if x.shape[0] == 1:
+        # Expanded adjoints from a sum have zero strides.
+        return torch.randn((), device=x.device, dtype=x.dtype, generator=rng).expand_as(x)
     return torch.randn(*x.shape, 2, device=x.device, dtype=x.dtype, generator=rng)[
         ..., 0
     ]
@@ -85,10 +94,14 @@ def _outputs(result):
     torch.cuda.is_available() and find_spec("triton"), "requires CUDA and Triton"
 )
 class FusedMessageTests(unittest.TestCase):
+    def setUp(self):
+        if torch.version.hip or torch.cuda.get_device_capability()[0] < 8:
+            self.skipTest("requires NVIDIA SM80 or newer")
+
     def test_numerical_derivatives(self):
         # Keep the finite-difference checks small. Every order is checked below.
         for op, _, _, inputs, center, neighbor in _cases(torch.float64, numerical=True):
-            with self.subTest(op=op.__name__):
+            with self.subTest(op=op.__name__, shape=tuple(inputs[0].shape)):
 
                 def run(*xs):
                     return op(*xs, center, neighbor)
@@ -106,7 +119,9 @@ class FusedMessageTests(unittest.TestCase):
         for dtype in (torch.float32, torch.float64):
             tol = 2e-5 if dtype == torch.float32 else 1e-11
             for op, ref, k, inputs, center, neighbor in _cases(dtype):
-                with self.subTest(op=op.__name__, k=k, dtype=dtype):
+                with self.subTest(
+                    op=op.__name__, k=k, dtype=dtype, shape=tuple(inputs[0].shape)
+                ):
                     actual = _outputs(op(*inputs, center, neighbor))
                     expected = _outputs(ref(*inputs, center, neighbor))
                     torch.testing.assert_close(actual, expected, rtol=tol, atol=tol)
@@ -177,18 +192,29 @@ class FusedMessageTests(unittest.TestCase):
         self.assertTrue(torch.autograd.gradgradcheck(fn, inputs, fast_mode=True))
 
     def test_model_force_and_virial_parameter_gradients(self):
-        for state_l_max in (0, 4):
-            with self.subTest(state_l_max=state_l_max):
-                self._check_model_gradients(state_l_max)
+        # Vary scalar group width independently of the angular width.
+        for order, channels, width, layers in (
+            (0, 32, 32, 2), (0, 24, 12, 1), (0, 64, 24, 2),
+            (4, 32, 32, 2), (4, 48, 32, 2), (4, 64, 32, 2),
+            (2, 33, 17, 3), (3, 65, 48, 1), (5, 17, 12, 1), (1, 131, 7, 1),
+            (0, 11, 256, 1),
+        ):
+            with self.subTest(
+                order=order, channels=channels, group_width=width, layers=layers
+            ):
+                self._check_model_gradients(order, channels, width, layers)
 
-    def _check_model_gradients(self, state_l_max):
+    def _check_model_gradients(self, state_l_max, channels, width, layers):
         from test_mobius_equivariant import _model, _batch
 
         model = _model(
             "cuda",
             state_l_max=state_l_max,
-            hidden_dim=64,
-            angular_channels=32,
+            l_max=max(4, state_l_max),
+            message_cutoff=3.0,
+            hidden_dim=2 * width,
+            angular_channels=channels,
+            message_layers=layers,
             message_basis_size=17,
             has_q_123=1,
             has_q_233=1,
@@ -210,6 +236,56 @@ class FusedMessageTests(unittest.TestCase):
         )
         self.assertEqual(keys, list(model.state_dict()))
         torch.testing.assert_close(run(), expected, rtol=1e-9, atol=1e-10)
+
+    def test_graph_replay_and_optimizer_updates_match_eager(self):
+        import copy
+
+        from rune.training.cuda_graph import CudaGraphCache
+        from test_graph_overlap import _sample
+        from test_mobius_equivariant import _model
+
+        for order, depth, channels in (
+            (0, 0, 32), (4, 0, 32), (0, 2, 24),
+            (4, 2, 32), (4, 2, 48), (4, 2, 64),
+        ):
+            with self.subTest(order=order, layers=depth, channels=channels):
+                model = _model(
+                    "cuda", hidden_dim=64, state_l_max=order, message_layers=depth,
+                    angular_channels=channels, has_q_112=1, l_max_5body=1,
+                ).train()
+                eager = copy.deepcopy(model)
+                self.assertTrue(model.enable_triton_descriptors())
+                if depth:
+                    self.assertTrue(model.enable_triton_messages())
+                    self.assertTrue(all(b.fuse_angular for b in model.message_blocks))
+                cache = CudaGraphCache(model, [1, 1, 0.1], torch.device("cuda"))
+                optimizers = [
+                    torch.optim.AdamW(m.parameters(), lr=1e-4) for m in (eager, model)
+                ]
+                for scale in (1.0, 0.97, 0.99):
+                    batch = _sample(model, scale)
+                    # A uniform MAE seed can cancel the entire force gradient.
+                    batch["forces"][::2].neg_()
+                    inputs = {
+                        k: v.cuda() if torch.is_tensor(v) else v for k, v in batch.items()
+                    }
+                    for optimizer in optimizers:
+                        optimizer.zero_grad(set_to_none=True)
+                    loss, expected = cache._loss(eager(inputs), inputs)
+                    loss.backward()
+                    actual = cache.run(batch)
+                    torch.testing.assert_close(actual, expected, rtol=1e-8, atol=1e-9)
+                    torch.testing.assert_close(
+                        [p.grad for p in model.parameters()],
+                        [p.grad for p in eager.parameters()],
+                        rtol=1e-8, atol=1e-9,
+                    )
+                    for optimizer in optimizers:
+                        optimizer.step()
+                    torch.testing.assert_close(
+                        model.state_dict(), eager.state_dict(), rtol=1e-8, atol=1e-9
+                    )
+                self.assertEqual(len(cache.steps), 1)
 
 
 class MessageConfigTests(unittest.TestCase):

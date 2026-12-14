@@ -4,40 +4,51 @@ import torch
 import triton
 import triton.language as tl
 
+from .fusion import VECTOR_TILE
+
 
 @triton.jit
 def _vector_kernel(
     X, G, U, Center, Neighbor,
     Y, DY, DX, DG, DU, VX, VG, VU,
-    edges, BLOCK: tl.constexpr, ORDER: tl.constexpr,
+    edges, channels, BLOCK: tl.constexpr, BLOCK_C: tl.constexpr,
+    FULL: tl.constexpr, ORDER: tl.constexpr,
 ):
-    # Y[i,k,c] += X[j,c] * G[e,c] * U[e,k]. Keep the 32 channels
-    # contiguous for both the atomic writes and the subsequent vector mix.
+    # Y[i,k,c] += X[j,c] * G[e,c] * U[e,k]. Keep every channel of an
+    # edge together so both adjoints write the complete DU[e,k] once.
     e = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    c = tl.arange(0, 32)
+    c = tl.arange(0, BLOCK_C)
     valid = e < edges
-    i = tl.load(Center + e, valid, other=0)
-    j = tl.load(Neighbor + e, valid, other=0)
-    src = j[:, None] * 32 + c[None, :]
-    gate = e[:, None] * 32 + c[None, :]
-    dst = i[:, None] * 96 + c[None, :]
-    x = tl.load(X + src, valid[:, None], other=0.0)
-    g = tl.load(G + gate, valid[:, None], other=0.0)
+    if FULL:
+        pitch = BLOCK_C
+        mask = valid[:, None]
+    else:
+        pitch = channels
+        mask = valid[:, None] & (c[None, :] < channels)
+    i = tl.load(Center + e, valid, other=0).to(tl.int64)
+    j = tl.load(Neighbor + e, valid, other=0).to(tl.int64)
+    # A valid edge index can still overflow int32 after applying its pitch.
+    e = e.to(tl.int64)
+    src = j[:, None] * pitch + c[None, :]
+    gate = e[:, None] * pitch + c[None, :]
+    dst = i[:, None] * (3 * pitch) + c[None, :]
+    x = tl.load(X + src, mask, other=0.0)
+    g = tl.load(G + gate, mask, other=0.0)
     weight = x * g
     if ORDER > 0:
-        dot = tl.full((BLOCK, 32), 0.0, x.dtype)
+        dot = tl.full((BLOCK, BLOCK_C), 0.0, x.dtype)
     if ORDER == 2:
-        vx = tl.load(VX + src, valid[:, None], other=0.0)
-        vg = tl.load(VG + gate, valid[:, None], other=0.0)
+        vx = tl.load(VX + src, mask, other=0.0)
+        vg = tl.load(VG + gate, mask, other=0.0)
         dweight = vx * g + x * vg
-        vdot = tl.full((BLOCK, 32), 0.0, x.dtype)
+        vdot = tl.full((BLOCK, BLOCK_C), 0.0, x.dtype)
     for k in tl.static_range(3):
         u = tl.load(U + e * 3 + k, valid, other=0.0)
-        slot = dst + k * 32
+        slot = dst + k * pitch
         if ORDER == 0:
-            tl.atomic_add(Y + slot, weight * u[:, None], valid[:, None], sem="relaxed")
+            tl.atomic_add(Y + slot, weight * u[:, None], mask, sem="relaxed")
         else:
-            dy = tl.load(DY + slot, valid[:, None], other=0.0)
+            dy = tl.load(DY + slot, mask, other=0.0)
             dot += dy * u[:, None]
             if ORDER == 1:
                 du = tl.sum(dy * weight, axis=1)
@@ -47,7 +58,7 @@ def _vector_kernel(
                 vu = tl.load(VU + e * 3 + k, valid, other=0.0)
                 vdot += dy * vu[:, None]
                 tangent = dweight * u[:, None] + weight * vu[:, None]
-                tl.atomic_add(Y + slot, tangent, valid[:, None], sem="relaxed")
+                tl.atomic_add(Y + slot, tangent, mask, sem="relaxed")
                 du = tl.sum(dy * dweight, axis=1)
             tl.store(DU + e * 3 + k, du, valid)
     if ORDER > 0:
@@ -57,25 +68,28 @@ def _vector_kernel(
         else:
             dx = vg * dot + g * vdot
             dg = vx * dot + x * vdot
-        tl.atomic_add(DX + src, dx, valid[:, None], sem="relaxed")
-        tl.store(DG + gate, dg, valid[:, None])
+        tl.atomic_add(DX + src, dx, mask, sem="relaxed")
+        tl.store(DG + gate, dg, mask)
 
 
 def _launch(order, x, g, u, center, neighbor, dy=None, vx=None, vg=None, vu=None):
     y = dx = dg = du = None
+    channels = x.shape[1]
     if order != 1:
-        y = x.new_zeros((x.shape[0], 3, 32))
+        y = x.new_zeros((x.shape[0], 3, channels))
     if order:
         dx = torch.zeros_like(x)
         dg, du = torch.empty_like(g), torch.empty_like(u)
     edges = center.numel()
     if edges:
-        block = 4
+        block_c = triton.next_power_of_2(channels)
+        block = max(1, VECTOR_TILE // block_c)
         with torch.cuda.device(x.device):
             _vector_kernel[(triton.cdiv(edges, block),)](
                 x, g, u, center, neighbor,
                 y, dy, dx, dg, du, vx, vg, vu,
-                edges, BLOCK=block, ORDER=order, num_warps=4,
+                edges, channels, BLOCK=block, BLOCK_C=block_c,
+                FULL=channels == block_c, ORDER=order, num_warps=4,
             )
     return y, dx, dg, du
 
@@ -120,14 +134,14 @@ class _Adjoint(torch.autograd.Function):
 
 
 def vector_message(source, gates, unit, center, neighbor):
-    """Return [N,3,32] gated sums without materializing [E,32,3] edge vectors."""
-    if source.ndim != 2 or source.shape[1] != 32:
-        raise ValueError("Expected scalar channels [N,32].")
+    """Return [N,3,C] gated sums without materializing [E,C,3] edge vectors."""
+    if source.ndim != 2 or not source.shape[1]:
+        raise ValueError("Expected scalar channels [N,C] with C > 0.")
     edges = center.numel()
     if center.ndim != 1 or neighbor.shape != center.shape:
         raise ValueError("Expected one center and one neighbor per edge.")
-    if gates.shape != (edges, 32) or unit.shape != (edges, 3):
-        raise ValueError("Expected gates [E,32] and unit vectors [E,3].")
+    if gates.shape != (edges, source.shape[1]) or unit.shape != (edges, 3):
+        raise ValueError("Expected gates [E,C] and unit vectors [E,3].")
     if source.dtype not in (torch.float32, torch.float64) or not (
         source.dtype == gates.dtype == unit.dtype
     ):

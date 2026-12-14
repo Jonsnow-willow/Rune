@@ -55,6 +55,7 @@ class Calculator(ASECalculator):
                     "FP32 or FP64 and deterministic algorithms disabled."
                 )
             self.model.enable_triton_messages()
+        self.triton_plan = self.model.triton_plan()
         self._graphs = None
         if cuda_graph:
             from .graph import InferenceGraphs

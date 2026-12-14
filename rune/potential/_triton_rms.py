@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .fusion import RMS_WIDTHS
+
 
 @triton.jit
 def _rms_kernel(
@@ -99,7 +101,7 @@ def rms_norm(x, weight, eps):
     if (
         not x.is_cuda or x.device != weight.device
         or x.dtype not in (torch.float32, torch.float64) or x.dtype != weight.dtype
-        or x.ndim == 0 or x.shape[-1] not in (64, 128, 256)
+        or x.ndim == 0 or x.shape[-1] not in RMS_WIDTHS
         or weight.shape != (x.shape[-1],)
     ):
         return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * weight
