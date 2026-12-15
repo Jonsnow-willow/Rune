@@ -13,7 +13,6 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +30,10 @@ from rune.potential.install_gpumd import install_gpumd
 from rune.potential.model import Mobius
 from rune.potential.plugin import load_model, resolve_params
 
+
+PUBLISHED_MODELS = (
+    "mobius-oam-earth", "mobius-oam-mars", "mobius-oam-moon", "mobius-oam-titan",
+)
 
 ARCHITECTURES = {
     "local-invariant": (0, 0),
@@ -129,23 +132,40 @@ class InstallerTests(unittest.TestCase):
                           (root / "CMakeLists.txt").read_text())
             self.assertIn("check_mobius_heat_current", (root / "src/main_gpumd/run.cu").read_text())
 
-    def test_install_before_the_fp32_option_gains_it_on_reinstall(self):
-        # A copy patched by an installer that predates the option must gain it
-        # exactly once, without duplicating the existing GPUMD_MOBIUS block.
+    def test_precision_option_is_installed_once(self):
         with tempfile.TemporaryDirectory() as value:
             root = Path(value)
             write_minimal_gpumd_tree(root)
             install_gpumd(root)
             cmake = root / "CMakeLists.txt"
-            stripped = re.sub(r"  option\(GPUMD_MOBIUS_FP32 [\s\S]*?  endif\(\)\n", "",
-                              cmake.read_text())
-            self.assertNotIn("GPUMD_MOBIUS_FP32", stripped)
-            cmake.write_text(stripped)
+            original = cmake.read_text()
+            cmake.write_text(original.partition("option(GPUMD_MOBIUS_FP32 ")[0].rstrip() + "\n")
             install_gpumd(root)
-            self.assertEqual(cmake.read_text().count("option(GPUMD_MOBIUS "), 1)
-            self.assertEqual(cmake.read_text().count("option(GPUMD_MOBIUS_FP32 "), 1)
             install_gpumd(root)
-            self.assertEqual(cmake.read_text().count("option(GPUMD_MOBIUS_FP32 "), 1)
+            self.assertEqual(cmake.read_text().strip(), original.strip())
+
+    @unittest.skipUnless(shutil.which("make"), "Make is required")
+    def test_make_precision_switch_rebuilds_objects(self):
+        with tempfile.TemporaryDirectory() as value:
+            root = Path(value)
+            write_minimal_gpumd_tree(root)
+            install_gpumd(root)
+            src = root / "src"
+            # Record the compiler flags in each object without requiring CUDA.
+            (src / "makefile").write_text(
+                "gpumd: force/force.o\n"
+                "force/%.o: force/%.cu\n"
+                "\t@echo $(CFLAGS) > $@\n"
+            )
+            for flag in (0, 1, 0):
+                args = ["make", "-f", "makefile_mobius", "gpumd"]
+                if flag:
+                    args.append("MOBIUS_FP32=1")
+                subprocess.run(args, cwd=src, check=True, capture_output=True)
+                for source in (src / "force").rglob("*.cu"):
+                    flags = source.with_suffix(".o").read_text().split()
+                    self.assertIn("-DGPUMD_MOBIUS=1", flags)
+                    self.assertEqual("-DMOBIUS_FP32=1" in flags, bool(flag))
 
 
 class GPUMDRuns:
@@ -261,9 +281,7 @@ class NativeGPUMDTests(GPUMDRuns, unittest.TestCase):
 
     def test_published_models(self):
         models = Path(__file__).resolve().parents[1] / "models"
-        for name in (
-            "mobius-oam-earth", "mobius-oam-mars", "mobius-oam-moon", "mobius-oam-titan",
-        ):
+        for name in PUBLISHED_MODELS:
             with self.subTest(model=name):
                 model = load_model(models / name / "model.pt", device="cpu")
                 self.run_model(model.double().eval(), self.small_atoms(), name, steps=3)
@@ -496,12 +514,20 @@ class NativeGPUMDFP32Tests(GPUMDRuns, unittest.TestCase):
 
     def test_published_models_in_single_precision(self):
         models = Path(__file__).resolve().parents[1] / "models"
-        for name in ("mobius-oam-earth", "mobius-oam-mars", "mobius-oam-moon"):
+        for name in PUBLISHED_MODELS:
             with self.subTest(model=name):
                 model = load_model(models / name / "model.pt", device="cpu")
                 self.run_model(model.double().eval(), self.small_atoms(), name+"-fp32", steps=3,
                                binary=os.environ["RUNE_GPUMD_FP32_BINARY"],
                                tolerances=FP32_TOLERANCES, precision="single")
+
+    def test_fp32_rejects_out_of_range_weights(self):
+        model = model_for("local-invariant")
+        with torch.no_grad():
+            model.q_scaler.fill_(1.e40)
+        output = self.run_model(model, self.small_atoms(), "fp32-overflow",
+                                binary=os.environ["RUNE_GPUMD_FP32_BINARY"], expect_failure=True)
+        self.assertIn("tensor value outside working precision range", output)
 
     def test_single_precision_build_differs_from_fp64_build(self):
         # A missing or ignored flag produces a bitwise-identical FP64 run, which

@@ -12,9 +12,8 @@
 
 // Runtime-sized, row-major native evaluator. No PyTorch runtime is required.
 namespace mobius_native {
-// Model math runs in the build's working precision. Geometry (position
-// differences, cutoff tests), model-file parsing and the reductions into
-// GPUMD's double outputs stay double in both builds.
+// Positions and neighbor searches use double. Edge vectors and model
+// tensors use Real. GPUMD accumulates the final outputs in double.
 #ifdef MOBIUS_FP32
 using Real = float;
 #else

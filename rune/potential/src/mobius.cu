@@ -87,12 +87,14 @@ Model read_model(const char* path) {
       size *= dimension;
       if (axis == rank-1) cols = dimension; else rows *= dimension;
     }
-    std::vector<double> parsed(size);
-    for (double& value : parsed)
-      require(bool(in >> value) && std::isfinite(value), "missing or nonfinite tensor values");
-    // Parse in double and narrow once at load: the file stays the source of
-    // truth and every later read sees the working precision.
-    std::vector<Real> values(parsed.begin(), parsed.end());
+    std::vector<Real> values(size);
+    for (Real& value : values) {
+      double parsed;
+      require(bool(in >> parsed) && std::isfinite(parsed), "missing or nonfinite tensor values");
+      require(std::abs(parsed) <= std::numeric_limits<Real>::max(),
+              "tensor value outside working precision range");
+      value = static_cast<Real>(parsed);
+    }
     Tensor tensor(rows, cols, Init::uninitialized);
     tensor.values.assign(values);
     require(model.tensors.emplace(key, tensor).second, "duplicate tensor name");

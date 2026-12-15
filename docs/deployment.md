@@ -62,8 +62,8 @@ make -C runs/GPUMD/src -f makefile_mobius gpumd CUDA_ARCH=-arch=sm_80
 ```
 
 All Möbius variants use the same evaluator. It reads model dimensions
-and weights from `mobius.txt` at runtime. The enabled build retains other
-potential types and uses FP64 arithmetic and cuBLAS for the Möbius evaluator.
+and weights from `mobius.txt` at runtime. The build retains other
+potential types and defaults to FP64.
 
 You can also build with CMake after installing the adapter.
 
@@ -78,9 +78,16 @@ With `GPUMD_MOBIUS` disabled, the native evaluator is not compiled.
 
 ### Single-precision evaluation
 
-The evaluator defaults to FP64. Add `-DGPUMD_MOBIUS_FP32=ON` to the CMake
-configure step to evaluate the model math in single precision, which is several
-times faster on GPUs whose FP32 throughput far exceeds FP64:
+Use the same `mobius.txt` for either precision. To build with FP32, add
+`MOBIUS_FP32=1` to the Make command or `-DGPUMD_MOBIUS_FP32=ON` to the
+CMake configuration. The startup message reports the selected precision.
+
+```bash
+make -C runs/GPUMD/src -f makefile_mobius gpumd CUDA_ARCH=-arch=sm_80 MOBIUS_FP32=1
+```
+
+Make replaces the executable in `src/`. To keep both binaries, use separate
+CMake build directories.
 
 ```bash
 cmake -S runs/GPUMD -B runs/GPUMD/build-mobius-fp32 \
@@ -88,22 +95,9 @@ cmake -S runs/GPUMD -B runs/GPUMD/build-mobius-fp32 \
 cmake --build runs/GPUMD/build-mobius-fp32 --target gpumd -j 4
 ```
 
-The option is a compile-time switch, so FP64 and FP32 come from separate build
-directories; the `makefile_mobius` route stays FP64. The startup line reports
-the selected precision (`Möbius native CUDA: ... (single precision).` or
-`... (double precision).`). What stays double in both builds:
-
-- model-file parsing and tensor loading;
-- position handling, edge geometry and neighbor construction;
-- the ZBL per-edge arithmetic;
-- the reductions into GPUMD's double outputs. Per-edge force and virial
-  contributions are computed in the working precision and widened before
-  accumulation, and the per-atom energy reduction accumulates in double.
-
-Energies, forces and virials therefore differ from the FP64 build at FP32
-round-off level; the published Earth, Mars and Moon checkpoints on a 128-atom
-rattled Si cell agree with the FP64 build to within 3e-8 relative in total
-energy, 4.1e-6 eV/Å in forces and 3.3e-6 eV in per-atom virial.
+The FP32 build stores edge vectors and model tensors in single precision.
+Positions, neighbor searches, per-edge ZBL arithmetic and accumulation into
+GPUMD outputs use double precision.
 
 ## Run a simulation
 
@@ -154,8 +148,8 @@ The tests check the published recipes and ASE predictions, exercise all four
 architectures and compare each saved frame against FP64 RUNE. They check
 per-atom energies, forces and all nine components of the total virial after
 accounting for the transposed virial convention. Absolute and relative
-tolerances are both `2e-9` for the native comparisons.
+tolerances are both `2e-9` for the FP64 comparisons.
 
-To run the FP32 integration checks as well, build a second executable with
-`-DGPUMD_MOBIUS_FP32=ON` and export `RUNE_GPUMD_FP32_BINARY` alongside
-`RUNE_GPUMD_BINARY`.
+For FP32 checks, set `RUNE_GPUMD_FP32_BINARY` to the absolute path of the
+single-precision executable alongside the FP64 `RUNE_GPUMD_BINARY` and rerun
+the tests. The two builds use separate numerical tolerances.
