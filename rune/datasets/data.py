@@ -288,13 +288,19 @@ def get_dataloader_options(
 ) -> dict:
     data = config["data"]
     num_workers = data["num_workers"]
-    pin_memory_default = context is not None and context.device.type == "cuda"
-    pin_memory = _parse_bool(data["pin_memory"], default=pin_memory_default)
+    is_cuda = context is not None and context.device.type == "cuda"
+    pin_memory = _parse_bool(data["pin_memory"], default=is_cuda)
     kwargs = {
         "num_workers": num_workers,
         "pin_memory": pin_memory,
     }
     if num_workers > 0:
+        # Workers start on first iteration, after CUDA and DDP initialization.
+        method = data.get("multiprocessing_context", "auto")
+        if method == "auto":
+            method = "spawn" if is_cuda else None
+        if method is not None:
+            kwargs["multiprocessing_context"] = method
         kwargs["persistent_workers"] = _parse_bool(
             data["persistent_workers"], default=True
         )

@@ -287,7 +287,8 @@ class AccelerationPlan:
                 for d in getattr(loader.dataset, "datasets", [loader.dataset])
             )),
             triton_descriptors=getattr(descriptor, "fused", False),
-            triton_messages=any(b.fuse_scalar or b.fuse_angular for b in blocks),
+            triton_messages=bool(blocks and descriptor.compact_messages),
+            kernels=model.triton_plan() if hasattr(model, "triton_plan") else {},
             scalar_messages=any(getattr(b, "fuse_scalar", False) for b in blocks),
             vector_messages=angular and not model.uses_angular_state,
             angular_transport=angular and model.uses_angular_state,

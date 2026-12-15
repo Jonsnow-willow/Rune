@@ -2,7 +2,7 @@
 
 [Documentation](README.md) · [Model cards](../models/README.md)
 
-Use the bundled [Earth, Mars or Moon weights](../models/README.md) or a
+Use the bundled [Earth, Mars, Moon or Titan weights](../models/README.md) or a
 checkpoint from a [training run](training.md) with `plugin = "rune.potential"`.
 All four architectures support the same ASE interface. Run these examples
 from the repository root.
@@ -109,6 +109,10 @@ barostat. CPU users can enable the skin and force prefetch options.
   the training configuration. Both graph capture and Triton compilation
   add startup time. For short or one-off calculations, start with the
   default `cuda_graph=False` and `triton=False`.
+  Inspect `calculator.triton_plan` to see the selected inference paths.
+  Training and ASE use the same [message kernels](configuration.md#triton-message-fusion)
+  and width fallbacks. Only training uses the fused SiLU second derivative
+  and RMS normalization.
 
 The optimized paths keep the checkpoint precision. Neighbor ordering and
 parallel reductions can change floating-point rounding. Reuse the calculator

@@ -99,7 +99,7 @@ handled by the training workflow. Omitted settings use the listed defaults.
 | --- | --- |
 | `data` | `train_file = "train.xyz"`, optional `test_file`, `batch_size = 5`, `num_workers = 0`, `shuffle = true` |
 | `data` loading | `data_format = "auto"` (`eager` and `lazy_xyz` also supported), `lazy_threshold_mb = 512`, `frame_stride = 1`, optional `max_train_frames` / `max_test_frames` |
-| `data` workers | `pin_memory = "auto"`, `persistent_workers = "auto"`, `prefetch_factor = 2` |
+| `data` workers | `multiprocessing_context = "auto"`, `pin_memory = "auto"`, `persistent_workers = "auto"`, `prefetch_factor = 2` |
 | `data` indexing | `index_dir = ".rune_index"`, `cache_index = true`, `mmap_xyz = false` |
 | `optimizer` | AdamW: `epochs = 500`, `learning_rate = 0.001`, `weight_decay = 0.0001`, `beta1 = 0.9`, `beta2 = 0.999`, `eps = 1e-8` |
 | `loss` | `energy = 1.0`, `forces = 1.0`, `virial = 0.1` |
@@ -115,6 +115,19 @@ handled by the training workflow. Omitted settings use the listed defaults.
 `train_file` may be a list. `train_repeats` supplies one positive integer per
 training source; omission means one copy of each. The test dataset is a single
 file and is not repeated. See [mixed data](training.md#mixed-training-data).
+
+### DataLoader workers
+
+With `num_workers > 0`, `[data]` defaults to `multiprocessing_context = "auto"`.
+Training and validation use `spawn` on CUDA and the Python default on CPU,
+regardless of `runtime.acceleration`. With `num_workers = 0`, Rune starts no
+workers and ignores the start method.
+
+To select a method explicitly, set `multiprocessing_context` to `"spawn"`,
+`"forkserver"` or `"fork"` if supported by your platform. Avoid `fork` after
+CUDA or NCCL initialization. With `spawn` or `forkserver`, guard the training
+entry point in custom Python scripts with `if __name__ == "__main__":`.
+Large in-memory dataset indices may be copied into each worker.
 
 ### Automatic training acceleration
 
@@ -285,19 +298,28 @@ training environment, with a version compatible with its PyTorch build.
 The base package does not require Triton.
 
 Möbius supports these kernels on NVIDIA compute capability 8.0 or later
-in float32 and float64. Scalar fusion requires 32 hidden channels per
-message group. Moon fuses the transient Cartesian vector aggregation
-when `angular_channels = 32`. Titan uses 32 channels for angular states
-of orders 1 through 4. Width checks for scalar and vector messages are
-independent. With either path active,
-the model also batches angular polynomial evaluations and fuses message
-Chebyshev bases of size up to 32. Other widths keep the corresponding
-PyTorch operation.
+in float32 and float64. Choose model dimensions for the physics. A group
+still has to divide the scalar width evenly. The kernels tile the resulting
+width and mask unused lanes, including odd and non-power-of-two widths.
+The current execution plans select the following paths independently.
 
-For SiLU edge networks with scalar fusion, training also combines the
-operations in the second derivative of the activation. Moon training
-shares one projection for the scalar and 32-channel vector gates and
-fuses RMS normalization at widths 64, 128 and 256.
+| Operation | Fused path |
+|---|---|
+| Scalar messages | Up to 256 hidden channels per group, one group reduction per row |
+| Transient Cartesian vectors | Up to 128 channels, one direction gradient per edge |
+| Persistent angular projections and transport | Orders 1–4, iterating over channel tiles as needed. Higher orders in the same block run in PyTorch |
+| Message basis | 2–32 functions, counted directly by `message_basis_size` |
+| Edge activation | SiLU or Swish double backward in training |
+| RMS normalization | Training with scalar-state messages and widths 64, 128 or 256 |
+
+A row wider than the supported scalar or vector tile uses PyTorch for that
+operation. Other eligible paths remain available. Descriptor basis sizes
+count from zero, so a configured maximum of 31 gives 32 functions.
+The four-order harmonic kernel and seven core invariants have separate
+shape requirements. See `kernels` in `logs/acceleration.json` for the selected
+implementations and fallback reasons. The lists for `probes` and `transport`
+start at order one. The plan shows selections at startup. Empty edges,
+autocast and unsupported runtime layouts can bypass individual launches.
 
 The kernels implement the mixed second derivatives used by force and
 virial losses. They use atomic accumulation, so small floating-point

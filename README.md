@@ -33,15 +33,17 @@ See [environment setup](docs/installation.md) for Windows and CUDA details.
 
 ## Möbius-OAM models
 
-[Earth](models/mobius-oam-earth/README.md), [Mars](models/mobius-oam-mars/README.md)
-and [Moon](models/mobius-oam-moon/README.md) cover 89 elements.
+[Earth](models/mobius-oam-earth/README.md), [Mars](models/mobius-oam-mars/README.md),
+[Moon](models/mobius-oam-moon/README.md) and [Titan](models/mobius-oam-titan/README.md)
+cover 89 elements.
 The [model catalog](models/README.md) compares their architectures,
 Matbench Discovery scores and GPUMD support, and links to weights and recipes.
 
 ## Use a trained model
 
-This example evaluates a silicon cell with Earth. To try Mars or Moon,
-change the model directory to `mobius-oam-mars` or `mobius-oam-moon`.
+This example evaluates a silicon cell with Earth. To try another model,
+replace `mobius-oam-earth` with `mobius-oam-mars`, `mobius-oam-moon` or
+`mobius-oam-titan`.
 
 ```python
 from ase.build import bulk

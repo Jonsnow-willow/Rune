@@ -15,7 +15,7 @@ from test_mobius_equivariant import _model
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class ASEGraphTests(unittest.TestCase):
-    def calculators(self, *, triton=False, state_l_max=4):
+    def calculators(self, *, triton=False, state_l_max=4, channels=32):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         path = Path(directory.name) / "tiny.pt"
@@ -26,7 +26,7 @@ class ASEGraphTests(unittest.TestCase):
             zbl=[1.0, 2.0],
             hidden_dim=64,
             message_groups=2,
-            angular_channels=32,
+            angular_channels=channels,
             l_max_5body=1,
             has_q_112=1,
         ).eval()
@@ -53,8 +53,14 @@ class ASEGraphTests(unittest.TestCase):
                 graph.results[name], value, rtol=2e-9, atol=2e-10
             )
 
-    def check_trajectory(self, triton, state_l_max=4):
-        ref, graph = self.calculators(triton=triton, state_l_max=state_l_max)
+    def check_trajectory(self, triton, state_l_max=4, channels=32):
+        ref, graph = self.calculators(triton=triton, state_l_max=state_l_max, channels=channels)
+        if triton:
+            self.assertEqual(graph.triton_plan["angular_channels"], channels)
+            if state_l_max:
+                self.assertEqual(graph.triton_plan["transport"], ["triton"] * state_l_max)
+            else:
+                self.assertEqual(graph.triton_plan["vector"], "triton")
         atoms = Atoms(
             "FeCFe",
             positions=[[0, 0, 0], [4.36, 0, 0], [0.4, 1.2, 0.5]],
@@ -128,6 +134,6 @@ class ASEGraphTests(unittest.TestCase):
     def test_fused_replay(self):
         if torch.cuda.get_device_capability()[0] < 8 or torch.version.hip:
             self.skipTest("requires NVIDIA SM80 or newer")
-        for order in (0, 4):
-            with self.subTest(state_l_max=order):
-                self.check_trajectory(True, order)
+        for order, channels in ((0, 32), (0, 24), (4, 32), (4, 48), (4, 64)):
+            with self.subTest(state_l_max=order, channels=channels):
+                self.check_trajectory(True, order, channels)

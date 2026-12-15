@@ -6,6 +6,8 @@ from math import comb
 import torch
 import torch.nn as nn
 
+from .fusion import supports_basis
+
 NUM_OF_ABC = 80  # 3 + 5 + ... + 17 for L_max = 8
 C3B_VALUES = [
     0.238732414637843,
@@ -386,7 +388,7 @@ def _chebyshev_basis_with_derivative(r, r_c, k_max, *, fused=False):
     x = 2.0 * r_shift * r_shift - 1.0
     dxdr = 4.0 * r_shift * rcinv
 
-    if fused and not r.requires_grad and 1 < k_max <= 32:
+    if fused and not r.requires_grad and supports_basis(k_max):
         from ._triton_basis import _Core
 
         # Fixed geometry only. Keep the descriptor's own cutoff convention.
@@ -531,7 +533,7 @@ class AngularDescriptor(nn.Module):
 
     def can_fuse(self, tensor):
         return (
-            self.fused and tensor.is_cuda
+            self.fused and tensor.is_cuda and not torch.are_deterministic_algorithms_enabled()
             and tensor.dtype in (torch.float32, torch.float64)
             and not torch.is_autocast_enabled()
         )

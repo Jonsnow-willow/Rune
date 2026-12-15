@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import mmap
+import multiprocessing
 import os
 import pickle
 import tempfile
@@ -14,8 +15,11 @@ import torch
 from torch.utils.data import ConcatDataset
 from torch.utils.data.distributed import DistributedSampler
 
+from rune.cli.run import load_config
 from rune.datasets.balanced import BalancedDistributedSampler
-from rune.datasets.data import build_dataloaders, build_dataset, get_dataset_path
+from rune.datasets.data import (
+    build_dataloaders, build_dataset, get_dataloader_options, get_dataset_path,
+)
 from rune.datasets.dataset import StructureDataset
 from rune.datasets.lazy_xyz import LazyDataset
 from rune.runtime.distributed import DistributedContext
@@ -130,6 +134,57 @@ class MixedDataTests(unittest.TestCase):
             config["runtime"]["acceleration"] = "auto"
             train, _ = build_dataloaders(self.path, config, self.params, acceleration=plan)
             self.assertFalse(any(ds.pread_xyz for ds in train.dataset.datasets))
+
+    def test_worker_start_method_config(self):
+        path = self.path / "rune.toml"
+        base = '[model]\nplugin = "rune.potential"\n[data]\n'
+        cuda = DistributedContext(0, 0, 2, "nccl", torch.device("cuda"))
+        cpu = DistributedContext(0, 0, 1, "gloo", torch.device("cpu"))
+        path.write_text(base + "num_workers = 1\n")
+        config = load_config(self.path)
+        self.assertEqual(config["data"]["multiprocessing_context"], "auto")
+        self.assertNotIn("multiprocessing_context", get_dataloader_options(config, cpu))
+        self.assertEqual(get_dataloader_options(config, cuda)["multiprocessing_context"], "spawn")
+
+        for method in multiprocessing.get_all_start_methods():
+            with self.subTest(method=method):
+                path.write_text(base + f'num_workers = 1\nmultiprocessing_context = "{method}"')
+                options = get_dataloader_options(load_config(self.path), cuda)
+                self.assertEqual(options["multiprocessing_context"], method)
+        for value in ('"invalid"', "true", '["spawn"]'):
+            path.write_text(base + f"multiprocessing_context = {value}")
+            with self.assertRaisesRegex(ValueError, "data.multiprocessing_context"):
+                load_config(self.path)
+        with patch("multiprocessing.get_all_start_methods", return_value=["spawn"]):
+            path.write_text(base + 'multiprocessing_context = "fork"')
+            options = get_dataloader_options(load_config(self.path), cuda)
+            self.assertNotIn("multiprocessing_context", options)
+            path.write_text(base + 'num_workers = 1\nmultiprocessing_context = "fork"')
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                load_config(self.path)
+
+    def test_auto_spawns_lazy_workers_for_graph_training_and_validation(self):
+        # Simulate the device decision, then run the real CPU worker and collator.
+        cuda = DistributedContext(0, 0, 1, "nccl", torch.device("cuda"))
+        self.first.write_text(
+            "2\nProperties=species:S:1:pos:R:3:forces:R:3 energy=1 "
+            'Lattice="10 0 0 0 10 0 0 0 10" pbc="F F F"\n'
+            "H 0 0 0 0 0 0\nH 1 0 0 0 0 0\n"
+        )
+        config = self.config(
+            train_file="first/train.xyz", test_file="first/train.xyz", batch_size=1,
+            num_workers=1, persistent_workers="auto", prefetch_factor=2,
+        )
+        config["loss"]["virial"] = 0.0
+        bucket = (4, 8, 8)
+        train, valid = build_dataloaders(
+            self.path, config, self.params, cuda, graph_buckets=[bucket]
+        )
+        for loader in (train, valid):
+            self.assertEqual(loader.multiprocessing_context.get_start_method(), "spawn")
+        batch = next(iter(train))
+        self.assertEqual(batch["graph_bucket"], bucket)
+        torch.testing.assert_close(batch["energy"], next(iter(valid))["energy"])
 
     def test_graph_training_disables_only_train_pinning(self):
         context = DistributedContext(0, 0, 1, "nccl", torch.device("cuda"))
