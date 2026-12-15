@@ -521,6 +521,20 @@ class NativeGPUMDFP32Tests(GPUMDRuns, unittest.TestCase):
                                binary=os.environ["RUNE_GPUMD_FP32_BINARY"],
                                tolerances=FP32_TOLERANCES, precision="single")
 
+    def test_published_message_models_near_cutoff(self):
+        # Isolated pairs straddle the 6 Å cutoff. No other neighbors mask
+        # the small message that enters the normalization at the inner pair.
+        atoms = Atoms("Si4", positions=[[7., 3., 6.], [12.9999, 3., 6.],
+                                        [7., 12., 6.], [13.0001, 12., 6.]],
+                      cell=[22., 22., 22.], pbc=True)
+        models = Path(__file__).resolve().parents[1] / "models"
+        for name in ("mobius-oam-moon", "mobius-oam-titan"):
+            with self.subTest(model=name):
+                model = load_model(models / name / "model.pt", device="cpu").double().eval()
+                self.run_model(model, atoms, name+"-fp32-cutoff", time_step=1.e-8,
+                               binary=os.environ["RUNE_GPUMD_FP32_BINARY"],
+                               tolerances=FP32_TOLERANCES, precision="single")
+
     def test_fp32_rejects_out_of_range_weights(self):
         model = model_for("local-invariant")
         with torch.no_grad():

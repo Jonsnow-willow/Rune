@@ -96,8 +96,8 @@ cmake --build runs/GPUMD/build-mobius-fp32 --target gpumd -j 4
 ```
 
 The FP32 build stores edge vectors and model tensors in single precision.
-Positions, neighbor searches, per-edge ZBL arithmetic and accumulation into
-GPUMD outputs use double precision.
+Positions, neighbor searches, message cutoff values and derivatives, per-edge
+ZBL terms and output sums are computed in double precision.
 
 ## Run a simulation
 

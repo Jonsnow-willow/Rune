@@ -6,7 +6,6 @@
 namespace mobius_native {
 namespace {
 constexpr int threads = 128;
-constexpr Real pi = 3.141592653589793238462643383279502884;
 int blocks(size_t n) { return int((n + threads - 1) / threads); }
 
 __device__ Real sigmoid(Real x) {
@@ -29,17 +28,14 @@ __global__ void scatter_kernel(int count, int width, const int* index,
 __global__ void geometry_kernel(int count, int basis, int pair, int elements,
     Real rc, const int* center, const int* neighbor, const int* types,
     const Real* vectors, const Real* embedding, Real* features,
-    Real* cutoff, Real* unit, Real* derivatives, Real* cutoff_derivative) {
+    const Real* cutoff, Real* unit, Real* derivatives, const Real* cutoff_derivative) {
   int e = blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= count) return;
   const Real* v = vectors + 3 * e;
   Real r = sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
   Real safe = fmax(r, Real(kTiny));
   for (int a=0; a<3; ++a) unit[3*e+a] = v[a] / safe;
-  Real fc = r < rc ? kHalf * cos(pi*r/rc) + kHalf : kZero;
-  Real dfc = r < rc ? -kHalf*pi/rc*sin(pi*r/rc) : kZero;
-  cutoff[e] = fc;
-  cutoff_derivative[e] = dfc;
+  const Real fc = cutoff[e], dfc = cutoff_derivative[e];
   Real x = kTwo*(r/rc-kOne)*(r/rc-kOne)-kOne;
   Real dx = kFour*(r/rc-kOne)/rc;
   Real prev = kOne, curr = x, dprev = kZero, dcurr = dx;
@@ -185,10 +181,10 @@ EdgeGeometry edge_geometry(const Model& m, const std::string& prefix, const Edge
   int basis=m.i("message_basis_size"), pair=m.i("pair_dim");
   EdgeGeometry g;
   g.features=Tensor(edges.count,basis+pair,Init::uninitialized);
-  g.cutoff=Tensor(edges.count,1,Init::uninitialized);
+  g.cutoff=edges.message_cutoff;
   g.unit=Tensor(edges.count,3,Init::uninitialized);
   g.basis_derivative=Tensor(edges.count,basis,Init::uninitialized);
-  g.cutoff_derivative=Tensor(edges.count,1,Init::uninitialized);
+  g.cutoff_derivative=edges.message_cutoff_derivative;
   if(edges.count) {
     geometry_kernel<<<blocks(edges.count),threads>>>(edges.count,basis,pair,m.i("n_types"),
       m.r("message_cutoff"),edges.center.data(),edges.neighbor.data(),edges.types.data(),

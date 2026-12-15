@@ -226,6 +226,7 @@ struct Edges {
   // Edges are contiguous by center; offsets has atoms+1 entries.
   Buffer<int> center, neighbor, types, offsets;
   Tensor vectors; // [directed edges, 3], includes the actual periodic image shift
+  Tensor message_cutoff, message_cutoff_derivative; // Shared by every message layer.
 };
 
 Tensor linear(const Tensor& x, const Tensor& weight, const Tensor& bias = Tensor());

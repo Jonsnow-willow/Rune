@@ -189,9 +189,25 @@ Model read_model(const char* path) {
   return model;
 }
 
+struct MessageCutoff {
+  double radius;
+  Real* value;
+  Real* derivative;
+};
+
+// Use the original displacement before rounding the edge vector. Near the
+// cutoff, float arithmetic can round 1 + cos(...) to zero while its derivative
+// remains nonzero. Message normalization amplifies the resulting error.
+__device__ void store_cutoff(MessageCutoff cutoff, int edge, double r2) {
+  constexpr double pi = 3.141592653589793238462643383279502884;
+  const double r = sqrt(r2), rc = cutoff.radius;
+  cutoff.value[edge] = r < rc ? 0.5 * cos(pi*r/rc) + 0.5 : 0.0;
+  cutoff.derivative[edge] = r < rc ? -0.5*pi/rc*sin(pi*r/rc) : 0.0;
+}
+
 __device__ void record_edge(int i, int j, double x, double y, double z, double rc2,
                            bool writing, const int* offsets, int& count,
-                           int* centers, int* neighbors, Real* vectors, int* invalid) {
+                           int* centers, int* neighbors, Real* vectors, MessageCutoff message, int* invalid) {
   const double r2 = x*x + y*y + z*z;
   if (r2 >= rc2) return;
   if (r2 < 1.e-24) { atomicExch(invalid, 1); return; }
@@ -199,6 +215,7 @@ __device__ void record_edge(int i, int j, double x, double y, double z, double r
     const int edge = offsets[i] + count;
     if (centers) centers[edge] = i;
     neighbors[edge] = j;
+    if (message.value) store_cutoff(message, edge, r2);
     if (vectors) {
       vectors[3*edge] = x; vectors[3*edge+1] = y; vectors[3*edge+2] = z;
     }
@@ -211,7 +228,7 @@ __device__ void record_edge(int i, int j, double x, double y, double z, double r
 __global__ void small_edges(Box box, int n, const double* position, double cutoff,
                             int ax, int ay, int az, bool writing, int* counts,
                             const int* offsets, int* centers, int* neighbors,
-                            Real* vectors, int* invalid) {
+                            Real* vectors, MessageCutoff message, int* invalid) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   int count = 0;
@@ -233,7 +250,7 @@ __global__ void small_edges(Box box, int n, const double* position, double cutof
           record_edge(i, j, box.cpu_h[0]*u+box.cpu_h[1]*v+box.cpu_h[2]*w,
                       box.cpu_h[3]*u+box.cpu_h[4]*v+box.cpu_h[5]*w,
                       box.cpu_h[6]*u+box.cpu_h[7]*v+box.cpu_h[8]*w,
-                      cutoff*cutoff, writing, offsets, count, centers, neighbors, vectors, invalid);
+                      cutoff*cutoff, writing, offsets, count, centers, neighbors, vectors, message, invalid);
         }
   }
   if (!writing) counts[i] = count;
@@ -264,7 +281,7 @@ __global__ void large_edges(Box box, int n, const double* position, double cutof
           double dx = position[j]-x, dy = position[n+j]-y, dz = position[2*n+j]-z;
           apply_mic(box, dx, dy, dz);
           record_edge(i, j, dx, dy, dz, cutoff*cutoff, writing, offsets, count,
-                      centers, neighbors, vectors, invalid);
+                      centers, neighbors, vectors, {}, invalid);
         }
       }
   if (!writing) counts[i] = count;
@@ -293,7 +310,7 @@ __global__ void check_displacement(Box box, int n, const double* position,
 __global__ void active_edges(Box box, int n, const double* position, double cutoff,
                              const int* candidate_offsets, const int* candidate_neighbors,
                              bool writing, int* counts, const int* offsets,
-                             int* centers, int* neighbors, Real* vectors, int* invalid) {
+                             int* centers, int* neighbors, Real* vectors, MessageCutoff message, int* invalid) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   int count = 0;
@@ -304,7 +321,7 @@ __global__ void active_edges(Box box, int n, const double* position, double cuto
     double z = position[2*n+j] - position[2*n+i];
     apply_mic(box, x, y, z);
     record_edge(i, j, x, y, z, cutoff*cutoff, writing, offsets, count,
-                centers, neighbors, vectors, invalid);
+                centers, neighbors, vectors, message, invalid);
   }
   if (!writing) counts[i] = count;
 }
@@ -445,14 +462,16 @@ mobius_native::Edges Mobius::make_edges(Box& box, const GPU_Vector<int>& types,
     } else ++neighbor_stats_.candidate_reuses;
   }
   auto build = [&](bool writing) {
+    const MessageCutoff message = {model_.r("message_cutoff"), edges.message_cutoff.data(),
+                                   edges.message_cutoff_derivative.data()};
     if (small)
       small_edges<<<grid,128>>>(box,n,wrapped_position_.data(),rc,images[0],images[1],images[2],writing,
-          counts_.data(),offsets_.data(),edges.center.data(),edges.neighbor.data(),edges.vectors.data(),invalid_.data());
+          counts_.data(),offsets_.data(),edges.center.data(),edges.neighbor.data(),edges.vectors.data(),message,invalid_.data());
     else
       active_edges<<<grid,128>>>(box,n,wrapped_position_.data(),rc,candidate_offsets_.data(),
           candidate_neighbors_.size() ? candidate_neighbors_.data() : nullptr,
           writing,counts_.data(),offsets_.data(),
-          edges.center.data(),edges.neighbor.data(),edges.vectors.data(),invalid_.data());
+          edges.center.data(),edges.neighbor.data(),edges.vectors.data(),message,invalid_.data());
     launch_check();
   };
   build(false);
@@ -465,6 +484,10 @@ mobius_native::Edges Mobius::make_edges(Box& box, const GPU_Vector<int>& types,
   edges.center.resize(edges.count, Init::uninitialized);
   edges.neighbor.resize(edges.count, Init::uninitialized);
   edges.vectors = Tensor(edges.count,3, Init::uninitialized);
+  if (model_.i("message_layers")) {
+    edges.message_cutoff = Tensor(edges.count,1,Init::uninitialized);
+    edges.message_cutoff_derivative = Tensor(edges.count,1,Init::uninitialized);
+  }
   if (edges.count) build(true);
   validate_neighbor_counts<<<grid,128>>>(n,offsets_.data(),edges.vectors.data(),
       model_.r("rcut_radial")*model_.r("rcut_radial"),
