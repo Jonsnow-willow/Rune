@@ -62,8 +62,8 @@ make -C runs/GPUMD/src -f makefile_mobius gpumd CUDA_ARCH=-arch=sm_80
 ```
 
 All Möbius variants use the same evaluator. It reads model dimensions
-and weights from `mobius.txt` at runtime. The enabled build retains other
-potential types and uses FP64 arithmetic and cuBLAS for the Möbius evaluator.
+and weights from `mobius.txt` at runtime. The build retains other
+potential types and defaults to FP64.
 
 You can also build with CMake after installing the adapter.
 
@@ -75,6 +75,29 @@ cmake --build runs/GPUMD/build-mobius --target gpumd -j 4
 
 Set `CMAKE_CUDA_ARCHITECTURES` to match your GPU.
 With `GPUMD_MOBIUS` disabled, the native evaluator is not compiled.
+
+### Single-precision evaluation
+
+Use the same `mobius.txt` for either precision. To build with FP32, add
+`MOBIUS_FP32=1` to the Make command or `-DGPUMD_MOBIUS_FP32=ON` to the
+CMake configuration. The startup message reports the selected precision.
+
+```bash
+make -C runs/GPUMD/src -f makefile_mobius gpumd CUDA_ARCH=-arch=sm_80 MOBIUS_FP32=1
+```
+
+Make replaces the executable in `src/`. To keep both binaries, use separate
+CMake build directories.
+
+```bash
+cmake -S runs/GPUMD -B runs/GPUMD/build-mobius-fp32 \
+  -DGPUMD_MOBIUS=ON -DGPUMD_MOBIUS_FP32=ON -DCMAKE_CUDA_ARCHITECTURES=80
+cmake --build runs/GPUMD/build-mobius-fp32 --target gpumd -j 4
+```
+
+The FP32 build stores edge vectors and model tensors in single precision.
+Positions, neighbor searches, message cutoff values and derivatives, per-edge
+ZBL terms and output sums are computed in double precision.
 
 ## Run a simulation
 
@@ -125,4 +148,8 @@ The tests check the published recipes and ASE predictions, exercise all four
 architectures and compare each saved frame against FP64 RUNE. They check
 per-atom energies, forces and all nine components of the total virial after
 accounting for the transposed virial convention. Absolute and relative
-tolerances are both `2e-9` for the native comparisons.
+tolerances are both `2e-9` for the FP64 comparisons.
+
+For FP32 checks, set `RUNE_GPUMD_FP32_BINARY` to the absolute path of the
+single-precision executable alongside the FP64 `RUNE_GPUMD_BINARY` and rerun
+the tests. The two builds use separate numerical tolerances.

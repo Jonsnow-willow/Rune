@@ -94,6 +94,13 @@ if(GPUMD_MOBIUS)
   target_compile_definitions(gpumd PRIVATE GPUMD_MOBIUS=1)
 endif()
 '''
+    if 'option(GPUMD_MOBIUS_FP32 ' not in cmake:
+        cmake += '''
+option(GPUMD_MOBIUS_FP32 "Evaluate the RUNE Möbius potential in single precision" OFF)
+if(GPUMD_MOBIUS AND GPUMD_MOBIUS_FP32)
+  target_compile_definitions(gpumd PRIVATE MOBIUS_FP32=1)
+endif()
+'''
     source_files = sorted(native.glob("*.cu")) + sorted(native.glob("*.cuh"))
     required = {"mobius.cu", "mobius.cuh", "kernels.cuh", "network.cu", "descriptor.cu",
                 "message.cu", "equivariant.cu", "force.cu"}
@@ -112,12 +119,26 @@ endif()
             # objects; changed content must get a fresh destination timestamp.
             shutil.copyfile(source, destination)
     (root / "src/makefile_mobius").write_text(
-        "# Use only in an independent GPUMD source copy.\n"
-        "include makefile\n"
-        "CFLAGS += -DGPUMD_MOBIUS=1\n"
-        "MOBIUS_OBJECTS = $(patsubst %.cu,%.o,$(wildcard force/mobius/*.cu))\n"
-        "$(MOBIUS_OBJECTS) force/force.o: $(wildcard force/mobius/*.cuh)\n"
-        "gpumd: $(MOBIUS_OBJECTS)\n", encoding="utf-8")
+        """# Use only in an independent GPUMD source copy.
+include makefile
+override CFLAGS += -DGPUMD_MOBIUS=1
+MOBIUS_FP32 ?= 0
+ifeq ($(MOBIUS_FP32),1)
+override CFLAGS += -DMOBIUS_FP32=1
+else ifneq ($(MOBIUS_FP32),0)
+$(error MOBIUS_FP32 must be 0 or 1)
+endif
+
+# Rebuild all users of the precision-dependent tensor layout when the flag changes.
+MOBIUS_STAMP := force/mobius/.precision-$(MOBIUS_FP32)
+$(MOBIUS_STAMP):
+\t@$(RM) force/mobius/.precision-0 force/mobius/.precision-1
+\t@echo $(MOBIUS_FP32) > $@
+
+MOBIUS_OBJECTS = $(patsubst %.cu,%.o,$(wildcard force/mobius/*.cu))
+$(MOBIUS_OBJECTS) force/force.o: $(wildcard force/mobius/*.cuh) $(MOBIUS_STAMP)
+gpumd: $(MOBIUS_OBJECTS)
+""", encoding="utf-8")
     return root
 
 

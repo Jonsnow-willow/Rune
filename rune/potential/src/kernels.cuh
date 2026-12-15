@@ -12,6 +12,18 @@
 
 // Runtime-sized, row-major native evaluator. No PyTorch runtime is required.
 namespace mobius_native {
+// Positions and neighbor searches use double. Edge vectors and model
+// tensors use Real. GPUMD accumulates the final outputs in double.
+#ifdef MOBIUS_FP32
+using Real = float;
+#else
+using Real = double;
+#endif
+// A bare double literal promotes a single-precision expression to FP64, which
+// on consumer hardware costs far more than the precision is worth. The model
+// math therefore uses these typed constants instead of writing the literals.
+constexpr Real kZero = 0.0, kOne = 1.0, kTwo = 2.0, kFour = 4.0, kHalf = 0.5;
+constexpr Real kTiny = 1.0e-12;
 inline void cuda_check(cudaError_t status) {
   if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
@@ -190,13 +202,13 @@ public:
 };
 struct Tensor {
   int rows = 0, cols = 0;
-  Buffer<double> values;
+  Buffer<Real> values;
   Tensor() = default;
   Tensor(int r, int c, Init init = Init::zero) : rows(r), cols(c) {
     if (r < 0 || c < 0) throw std::runtime_error("Negative tensor dimension");
     values.resize(checked_work_size(static_cast<size_t>(r) * c), init);
   }
-  double* data() const { return values.data(); }
+  Real* data() const { return values.data(); }
   size_t size() const { return values.size(); }
 };
 struct Model {
@@ -214,14 +226,15 @@ struct Edges {
   // Edges are contiguous by center; offsets has atoms+1 entries.
   Buffer<int> center, neighbor, types, offsets;
   Tensor vectors; // [directed edges, 3], includes the actual periodic image shift
+  Tensor message_cutoff, message_cutoff_derivative; // Shared by every message layer.
 };
 
 Tensor linear(const Tensor& x, const Tensor& weight, const Tensor& bias = Tensor());
 Tensor linear_backward(const Tensor& dy, const Tensor& weight);
 Tensor activate(const Tensor& x, int kind);
 Tensor activate_backward(const Tensor& x, const Tensor& dy, int kind);
-Tensor norm(const Tensor& x, const Tensor& weight, double eps);
-Tensor norm_backward(const Tensor& x, const Tensor& dy, const Tensor& weight, double eps);
+Tensor norm(const Tensor& x, const Tensor& weight, Real eps);
+Tensor norm_backward(const Tensor& x, const Tensor& dy, const Tensor& weight, Real eps);
 Tensor add(const Tensor& a, const Tensor& b);
 void add_inplace(Tensor& target, const Tensor& source);
 Tensor concat(const std::vector<Tensor>& parts);
