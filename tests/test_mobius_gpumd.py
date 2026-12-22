@@ -10,6 +10,7 @@ integration checks are skipped; the installer still runs on CPU.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from unittest.mock import patch
 import json
 import os
 from pathlib import Path
@@ -153,8 +154,9 @@ class InstallerTests(unittest.TestCase):
             src = root / "src"
             # Record the compiler flags in each object without requiring CUDA.
             (src / "makefile").write_text(
-                "gpumd: force/force.o\n"
-                "force/%.o: force/%.cu\n"
+                "CFLAGS = -std=c++14\n"
+                "gpumd: force/force.o main_gpumd/run.o\n"
+                "%.o: %.cu\n"
                 "\t@echo $(CFLAGS) > $@\n"
             )
             for flag in (0, 1, 0):
@@ -162,8 +164,10 @@ class InstallerTests(unittest.TestCase):
                 if flag:
                     args.append("MOBIUS_FP32=1")
                 subprocess.run(args, cwd=src, check=True, capture_output=True)
-                for source in (src / "force").rglob("*.cu"):
+                for source in src.rglob("*.cu"):
                     flags = source.with_suffix(".o").read_text().split()
+                    self.assertIn("-std=c++17", flags)
+                    self.assertNotIn("-std=c++14", flags)
                     self.assertIn("-DGPUMD_MOBIUS=1", flags)
                     self.assertEqual("-DMOBIUS_FP32=1" in flags, bool(flag))
 
@@ -211,6 +215,7 @@ class GPUMDRuns:
                 start = step*(len(atoms)+2)+2
                 data = np.array([[float(v) for v in line.split()[1:]]
                                  for line in lines[start:start+len(atoms)]])
+                self.assertTrue(np.isfinite(data).all(), f"{name} nonfinite output at step {step}")
                 frame = atoms.copy()
                 frame.positions = data[:, :3]
                 if frames is not None:
@@ -259,7 +264,7 @@ class NativeGPUMDTests(GPUMDRuns, unittest.TestCase):
         repository = Path(__file__).resolve().parents[1]
         with run_directory("neighbor-cache") as path:
             binary = path / "neighbor-check"
-            command = [nvcc, "-std=c++14", "-O3", f"-arch={architecture}", "-I", str(source),
+            command = [nvcc, "-std=c++17", "-O3", f"-arch={architecture}", "-I", str(source),
                        str(repository / "tests/native/mobius_neighbor.cu"),
                        *map(str, objects), "-lcublas", "-o", str(binary)]
             build = subprocess.run(command, text=True, stdout=subprocess.PIPE,
@@ -278,6 +283,14 @@ class NativeGPUMDTests(GPUMDRuns, unittest.TestCase):
         for mode in ARCHITECTURES:
             with self.subTest(mode=mode):
                 self.run_model(model_for(mode), self.small_atoms(), mode+"-small")
+
+    def test_small_box_partial_warp_and_multiple_images(self):
+        # The last three atoms share a padded warp. The short x axis
+        # admits self images and shifts of two cells for staggered pairs.
+        positions = [[1.08*((j+k) % 2), 1.5*j, 1.5*k]
+                     for j in range(5) for k in range(7)]
+        atoms = Atoms("Fe35", positions=positions, cell=[2.2, 7.5, 10.5], pbc=True)
+        self.run_model(model_for("angular-state-messages"), atoms, "small-images-tail")
 
     def test_published_models(self):
         models = Path(__file__).resolve().parents[1] / "models"
@@ -338,6 +351,19 @@ class NativeGPUMDTests(GPUMDRuns, unittest.TestCase):
                 self.run_model(model_for(mode, hidden_dim=36, ffn_dim=53,
                     message_dim=15, message_groups=3, blocks=2),
                     self.small_atoms(), mode+"-warp-tail")
+
+    def test_message_reduction_widths(self):
+        # One isolated center shares the batch with a connected cluster.
+        atoms = Atoms("FeCFeC", positions=[[1., 1., 1.], [2.7, 1., 1.],
+                      [1., 3., 1.], [10., 10., 10.]], cell=[22.]*3, pbc=True)
+        for mode in ("scalar-state-messages", "angular-state-messages"):
+            # Partial and multi-warp scalar groups, with both the direct
+            # atomic and the two-warp angular reductions.
+            for group_width, channels in ((17, 33), (35, 64)):
+                with self.subTest(mode=mode, group_width=group_width, channels=channels):
+                    model = model_for(mode, hidden_dim=2*group_width, message_groups=2,
+                                      angular_channels=channels)
+                    self.run_model(model, atoms, f"{mode}-width-{group_width}")
 
     def test_descriptor_derivatives_across_angular_orders(self):
         for order in (1, 2, 4, 6, 8):
@@ -496,14 +522,137 @@ class NativeGPUMDTests(GPUMDRuns, unittest.TestCase):
                 self.assertTrue(np.isfinite(values).all())
 
 
-@unittest.skipUnless(os.environ.get("RUNE_GPUMD_BINARY") and os.environ.get("RUNE_GPUMD_FP32_BINARY"),
-                     "RUNE_GPUMD_BINARY and RUNE_GPUMD_FP32_BINARY are both required")
-class NativeGPUMDFP32Tests(GPUMDRuns, unittest.TestCase):
-    """A second GPUMD build of the same copy, configured with -DGPUMD_MOBIUS_FP32=ON.
+@unittest.skipUnless(os.environ.get("RUNE_GPUMD_FP32_BINARY") and
+                     os.environ.get("RUNE_GPUMD_FP32_BASELINE"),
+                     "NVE comparison requires two FP32 executables")
+class NativeGPUMDLargeSiTests(unittest.TestCase):
+    """Compare both gate paths to a separately built FP32 reference."""
 
-    The harness does not configure or build GPUMD; point both variables at
-    executables built from one installed copy, one per precision.
-    """
+    def test_large_si_nve(self):
+        from ase.build import bulk
+
+        atoms = bulk("Si", "diamond", a=5.43, cubic=True).repeat((9, 9, 18))
+        atoms.rattle(stdev=.05, seed=42)
+        self.compare_nve(atoms, "large-si", "Si")
+
+    def test_ordered_pair_splines(self):
+        # Model type indices are sparse and different from the input order.
+        # Ti-O bonds also exercise Titan's short-range gate validation.
+        atoms = Atoms("SrTiO3", cell=np.eye(3)*3.905, pbc=True, scaled_positions=[
+            (0, 0, 0), (.5, .5, .5), (.5, .5, 0), (.5, 0, .5), (0, .5, .5),
+        ]).repeat((5, 5, 5))
+        atoms.rattle(stdev=.05, seed=17)
+        atoms.wrap()
+        # Scramble the input order to exercise the inverse mapping for
+        # per-atom energies, forces and all nine virial components.
+        atoms = atoms[np.random.default_rng(42).permutation(len(atoms))]
+        self.compare_nve(atoms, "sto", "9 ordered pairs")
+
+    def test_local_network_tile_tail(self):
+        from ase.build import bulk
+
+        # One complete 21,760-row tile followed by a single atom. The
+        # isolated last atom must also receive zero angular moments.
+        atoms = bulk("Si", "diamond", a=5.43, cubic=True).repeat((16, 17, 10))
+        atoms.rattle(stdev=.05, seed=42)
+        atoms.cell[2, 2] += 16
+        atoms += Atoms("Si", positions=[[0, 0, atoms.cell[2, 2]-8]])
+        # Titan also replays the short tile when regenerating derivatives.
+        self.compare_nve(atoms, "tile-tail", "Si",
+                         ("mobius-oam-earth", "mobius-oam-moon", "mobius-oam-titan"))
+
+    def test_earth_pipeline_partial_block(self):
+        from ase.build import bulk
+
+        # 21,760 + 17,151 rows. Both tiles use the fused RMSNorm adjoint,
+        # with a partially occupied 64-row block at the end of the second.
+        atoms = bulk("Si", "diamond", a=5.43, cubic=True).repeat((16, 16, 19))[:-1]
+        atoms.rattle(stdev=.05, seed=42)
+        self.compare_nve(atoms, "pipeline-tail", "Si", ("mobius-oam-earth",))
+
+    def compare_nve(self, atoms, case, table_label, names=PUBLISHED_MODELS):
+        models = Path(__file__).resolve().parents[1] / "models"
+        baseline = os.environ["RUNE_GPUMD_FP32_BASELINE"]
+        candidate = os.environ["RUNE_GPUMD_FP32_BINARY"]
+        for name in names:
+            with self.subTest(model=name), run_directory(name+"-"+case) as path:
+                model = load_model(models / name / "model.pt", device="cpu")
+                export_model(model, path / "mobius.txt")
+                write(path / "model.xyz", atoms, format="extxyz")
+                (path / "run.in").write_text(
+                    "potential mobius.txt\nvelocity 300 seed 12345\nensemble nve\n"
+                    "time_step 1\ndump_xyz 1 native.xyz precision double force potential virial\n"
+                    "run 1\n")
+
+                def evaluate(binary, spline, budget=512, mode="default", *, reference_run=False):
+                    output = path / "native.xyz"
+                    output.unlink(missing_ok=True)
+                    env = dict(os.environ, RUNE_MOBIUS_SPLINE_MIB=str(budget),
+                               RUNE_MOBIUS_RECOMPUTE_GATES=str(int(mode == "recompute")),
+                               RUNE_MOBIUS_TILE_GATES=str(int(mode.startswith("tile"))))
+                    if case == "tile-tail" and model.params["message_layers"]:
+                        for option in ("MESSAGE_DESCRIPTOR", "MESSAGE_NN", "MESSAGE_PIPELINE"):
+                            env.pop("RUNE_MOBIUS_" + option, None)
+                            if reference_run:
+                                env["RUNE_MOBIUS_" + option] = "0"
+                    if case == "pipeline-tail":
+                        env["RUNE_MOBIUS_EARTH_NN"] = "2"
+                        env["RUNE_MOBIUS_EARTH_PIPELINE"] = "0" if reference_run else "1"
+                    if mode.startswith("tile-"):
+                        # Force split centers and a partial tile with a non-warp-aligned size.
+                        env["RUNE_MOBIUS_TILE_EDGES"] = "1021"
+                        env["RUNE_MOBIUS_" + mode[5:]] = "0"
+                    if reference_run:
+                        env["RUNE_MOBIUS_SPATIAL"] = "0"
+                    if spline is None:
+                        env.pop("RUNE_MOBIUS_SPLINE", None)
+                        expect_splines = name in ("mobius-oam-moon", "mobius-oam-titan")
+                    else:
+                        env["RUNE_MOBIUS_SPLINE"] = str(int(spline))
+                        expect_splines = spline
+                    result = subprocess.run([binary], cwd=path, timeout=120, text=True,
+                        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                    self.assertEqual(result.returncode, 0, result.stdout[-3000:])
+                    self.assertIn("(single precision)", result.stdout)
+                    if expect_splines and budget == 1:
+                        self.assertIn("exceed the spline budget", result.stdout)
+                        self.assertNotIn("descriptor splines for", result.stdout)
+                    elif expect_splines:
+                        self.assertRegex(result.stdout,
+                            rf"descriptor splines for {table_label}: [1-9]\d* radial, [1-9]\d* angular")
+                        if model.params["message_layers"]:
+                            self.assertIn("first frame uses splines", result.stdout)
+                    else:
+                        self.assertNotIn("descriptor splines for", result.stdout)
+                    data = np.loadtxt(output, skiprows=2, usecols=range(4, 17))
+                    self.assertEqual(data.shape, (len(atoms), 13))
+                    self.assertTrue(np.isfinite(data).all())
+                    return dict(force=data[:, :3], energy=data[:, 3], virial=data[:, 4:])
+
+                reference = evaluate(baseline, False, reference_run=True)
+                modes = [(spline, 512, "default") for spline in (None, False, True)]
+                if case == "sto" and model.params["message_layers"]:
+                    modes.append((None, 1, "default"))  # Force direct fallback.
+                    if name == "mobius-oam-titan":
+                        modes.extend([(True, 512, "recompute"), (False, 512, "recompute"),
+                                      (True, 1, "tile")])
+                        modes.extend((True, 512, "tile-" + option) for option in
+                                     ("STREAM_HARMONICS", "STREAM_SCALAR", "REPLAY_RADIAL"))
+                if name == "mobius-oam-titan":
+                    # Large Si splits neighbor rows across multiple angular tiles.
+                    modes.append((True, 512, "tile"))
+                for spline, budget, mode in modes:
+                    with self.subTest(spline=spline, budget=budget, mode=mode):
+                        actual = evaluate(candidate, spline, budget, mode)
+                        for key, values in actual.items():
+                            rtol, atol = FP32_TOLERANCES[key]
+                            np.testing.assert_allclose(values, reference[key], rtol=rtol,
+                                                       atol=atol, err_msg=key)
+
+
+@unittest.skipUnless(os.environ.get("RUNE_GPUMD_FP32_BINARY"), "FP32 GPUMD binary required")
+class NativeGPUMDFP32Tests(GPUMDRuns, unittest.TestCase):
+    """Compare the FP32 GPUMD evaluator with the Python reference."""
 
     def test_modes_match_reference_within_single_precision(self):
         for mode in ARCHITECTURES:
@@ -521,11 +670,94 @@ class NativeGPUMDFP32Tests(GPUMDRuns, unittest.TestCase):
                                binary=os.environ["RUNE_GPUMD_FP32_BINARY"],
                                tolerances=FP32_TOLERANCES, precision="single")
 
+    @unittest.skipUnless(os.environ.get("RUNE_GPUMD_TEST_LARGE_TITAN") == "1",
+                         "Titan wide-index test requires a large GPU")
+    def test_titan_wide_gate_rows(self):
+        # With about 74 neighbors per atom the replicated gate tensor has
+        # more than 2^31 elements. Each replica must match the original.
+        atoms = Atoms("SrTiO3", cell=np.eye(3)*3.905, pbc=True, scaled_positions=[
+            (0, 0, 0), (.5, .5, .5), (.5, .5, 0), (.5, 0, .5), (0, .5, .5),
+        ]).repeat((20, 20, 20))
+        atoms.rattle(stdev=.05, seed=17)
+        atoms.wrap()
+        atoms.set_array("vel", np.zeros((len(atoms), 3)))
+        weights = Path(__file__).resolve().parents[1] / "models/mobius-oam-titan/model.pt"
+        with run_directory("wide-titan") as path:
+            export_model(load_model(weights, device="cpu"), path / "mobius.txt")
+            (path / "run.in").write_text(
+                "potential mobius.txt\nensemble nve\ntime_step 1e-8\n"
+                "dump_xyz 1 native.xyz precision double force potential virial\nrun 1\n")
+
+            def evaluate(replicas, tiled=False):
+                cell = atoms.repeat((1, 1, replicas))
+                write(path / "model.xyz", cell, format="extxyz")
+                output = path / "native.xyz"
+                output.unlink(missing_ok=True)
+                env = dict(os.environ, RUNE_MOBIUS_SPLINE="1", RUNE_MOBIUS_SPLINE_MIB="512",
+                           RUNE_MOBIUS_TILE_GATES=str(int(tiled)),
+                           RUNE_MOBIUS_RECOMPUTE_GATES=str(int(replicas > 1 and not tiled)))
+                result = subprocess.run([os.environ["RUNE_GPUMD_FP32_BINARY"]], cwd=path,
+                                        env=env, timeout=180, text=True, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT)
+                self.assertEqual(result.returncode, 0, result.stdout[-3000:])
+                self.assertIn("first frame uses splines", result.stdout)
+                data = np.loadtxt(output, skiprows=2, usecols=range(4, 17))
+                self.assertEqual(data.shape, (len(cell), 13))
+                self.assertTrue(np.isfinite(data).all())
+                return data
+
+            reference = np.tile(evaluate(1), (3, 1))
+            for tiled in (False, True):
+                with self.subTest(tiled=tiled):
+                    actual = evaluate(3, tiled)
+                    for key, col in (("force", slice(0, 3)), ("energy", 3), ("virial", slice(4, None))):
+                        rtol, atol = FP32_TOLERANCES[key]
+                        np.testing.assert_allclose(actual[:, col], reference[:, col], rtol=rtol,
+                                                   atol=atol, err_msg=key)
+
+    def test_mars_partial_tiles_and_angular_cutoff(self):
+        # The second Sr-O pair contributes only to the radial descriptor.
+        # The isolated Ti and five-atom tail exercise partially filled warps.
+        atoms = Atoms("SrOSrOTi", positions=[[3, 3, 3], [7.9999, 3, 3],
+                                              [3, 12, 3], [8.0001, 12, 3], [16, 16, 16]],
+                      cell=[24., 24., 24.], pbc=True)
+        path = Path(__file__).resolve().parents[1] / "models/mobius-oam-mars/model.pt"
+        model = load_model(path, device="cpu").double().eval()
+        self.run_model(model, atoms, "mars-partial", time_step=1.e-8,
+                       binary=os.environ["RUNE_GPUMD_FP32_BINARY"],
+                       tolerances=FP32_TOLERANCES, precision="single")
+
+    def test_message_neighbor_swap_with_equal_row_lengths(self):
+        # Stretch the rectangle in x and shrink it in y. Opposite sides
+        # cross the cutoff between steps without changing any row length.
+        # The fifth atom stays connected to all corners, the sixth to none.
+        atoms = Atoms("SrOTiOSiO", positions=[
+            [5., 5., 5.], [10.94, 5., 5.], [5., 11.06, 5.],
+            [10.94, 11.06, 5.], [8., 8., 6.], [17., 17., 17.],
+        ], cell=[25., 25., 25.], pbc=True)
+        velocities = [[-.5, .5, 0], [.5, .5, 0], [-.5, -.5, 0],
+                      [.5, -.5, 0], [0, 0, 0], [0, 0, 0]]
+        models = Path(__file__).resolve().parents[1] / "models"
+        for name in ("mobius-oam-moon", "mobius-oam-titan"):
+            with self.subTest(model=name):
+                path = models / name / "model.pt"
+                model = load_model(path, device="cpu").double().eval()
+                frames = []
+                self.run_model(model, atoms, name+"-neighbor-swap", steps=4, time_step=.04,
+                               frames=frames, velocities=velocities, precision="single",
+                               binary=os.environ["RUNE_GPUMD_FP32_BINARY"], tolerances=FP32_TOLERANCES)
+                for step, frame in enumerate(frames):
+                    i, j = neighbor_list("ij", frame, model.params["rcut_radial"])
+                    np.testing.assert_array_equal(np.bincount(i, minlength=6), [2, 2, 2, 2, 4, 0])
+                    self.assertEqual(set(j[i == 0]), {1 if step == 0 else 2, 4})
+
     def test_published_message_models_near_cutoff(self):
-        # Isolated pairs straddle the 6 Å cutoff. No other neighbors mask
-        # the small message that enters the normalization at the inner pair.
-        atoms = Atoms("Si4", positions=[[7., 3., 6.], [12.9999, 3., 6.],
-                                        [7., 12., 6.], [13.0001, 12., 6.]],
+        # Isolate pairs on both sides of the 6 Å cutoff and the 3 Å
+        # switch between the two half-angle forms of the message cutoff.
+        atoms = Atoms("Si8", positions=[[7., 3., 6.], [12.9999, 3., 6.],
+                                        [7., 12., 6.], [13.0001, 12., 6.],
+                                        [7., 3., 15.], [9.9999, 3., 15.],
+                                        [7., 12., 15.], [10.0001, 12., 15.]],
                       cell=[22., 22., 22.], pbc=True)
         models = Path(__file__).resolve().parents[1] / "models"
         for name in ("mobius-oam-moon", "mobius-oam-titan"):
@@ -535,6 +767,35 @@ class NativeGPUMDFP32Tests(GPUMDRuns, unittest.TestCase):
                                binary=os.environ["RUNE_GPUMD_FP32_BINARY"],
                                tolerances=FP32_TOLERANCES, precision="single")
 
+    def test_short_message_cutoff_with_distant_descriptor_edges(self):
+        # Outside the message cutoff the unclamped T16 would overflow FP32.
+        atoms = Atoms("FeCFe", positions=[[0, 0, 0], [.4, 0, 0], [5.5, 0, 0]],
+                      cell=[22., 22., 22.], pbc=True)
+        model = model_for("scalar-state-messages", rcut_radial=6., message_cutoff=.5,
+                          message_basis_size=17)
+        with patch.dict(os.environ, RUNE_MOBIUS_SPLINE="0"):
+            self.run_model(model, atoms, "short-cutoff", time_step=1.e-8,
+                           binary=os.environ["RUNE_GPUMD_FP32_BINARY"],
+                           tolerances=FP32_TOLERANCES, precision="single")
+
+    def test_rejects_invalid_descriptor_offsets(self):
+        model = model_for("local-invariant")
+        for table, value in (("basis", "999999"), ("invariant", ".5"), ("invariant", "0")):
+            with self.subTest(table=table, value=value):
+                def corrupt(text):
+                    lines = text.splitlines()
+                    row = next(i for i, line in enumerate(lines)
+                               if line.startswith(f"desc.{table}_offsets ")) + 1
+                    offsets = lines[row].split()
+                    offsets[1] = value
+                    lines[row] = " ".join(offsets)
+                    return "\n".join(lines) + "\n"
+
+                output = self.run_model(model, self.small_atoms(), "invalid-offsets",
+                                        binary=os.environ["RUNE_GPUMD_FP32_BINARY"],
+                                        edit_model_text=corrupt, expect_failure=True)
+                self.assertIn("Invalid descriptor polynomial offsets", output)
+
     def test_fp32_rejects_out_of_range_weights(self):
         model = model_for("local-invariant")
         with torch.no_grad():
@@ -543,6 +804,7 @@ class NativeGPUMDFP32Tests(GPUMDRuns, unittest.TestCase):
                                 binary=os.environ["RUNE_GPUMD_FP32_BINARY"], expect_failure=True)
         self.assertIn("tensor value outside working precision range", output)
 
+    @unittest.skipUnless(os.environ.get("RUNE_GPUMD_BINARY"), "FP64 comparison binary required")
     def test_single_precision_build_differs_from_fp64_build(self):
         # A missing or ignored flag produces a bitwise-identical FP64 run, which
         # the reference tolerance alone cannot distinguish from a real FP32 run.

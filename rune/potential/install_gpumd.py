@@ -21,6 +21,95 @@ def _once(text, marker, anchor, replacement):
     return text.replace(anchor, replacement, 1)
 
 
+def _total_virial_hook(root, force, header, run):
+    """Add the opt-in run-driver permission for the audited GPUMD interface.
+
+    Older source versions and skeleton test trees keep the full per-atom
+    contract. The numerical evaluator never enables this path on its own.
+    """
+    main_path = root / "src/main_gpumd/main.cu"
+    measure_path = root / "src/measure/measure.cuh"
+    if not main_path.is_file() or not measure_path.is_file():
+        return force, header, run, None
+    if not re.search(r'printf\("\* +version 5\.9\.1 +\*\\n"\);',
+                     main_path.read_text(encoding="utf-8")):
+        return force, header, run, None
+
+    measure = measure_path.read_text(encoding="utf-8")
+    start = "  measure.pre_run(number_of_steps, time_step, integrate, group, atom, box, force);"
+    step = ("    measure.pre_force(step, time_step, integrate, group, atom, box, force);\n"
+            "    compute_force();")
+    member = "  std::vector<std::unique_ptr<Action>> actions_;"
+    declaration = "  void check_mobius_heat_current(bool requested);"
+    marker = "mobius_allows_total_virial"
+    # Require the known run and measure anchors before patching any file.
+    if marker not in run and (run.count(start) != 1 or run.count(step) != 1 or
+                              measure.count(member) != 1 or header.count(declaration) != 1):
+        return force, header, run, None
+
+    measure = _once(measure, marker, member, '''  // Total virial is valid only when all active actions use global thermo
+  // or positions and velocities. Any other action keeps per-atom values.
+#if defined(GPUMD_MOBIUS) && defined(MOBIUS_FP32)
+public:
+  bool mobius_allows_total_virial() const
+  {
+    for (const auto& action : actions_) {
+      if (action->action_name != "dump_thermo" && action->action_name != "dump_restart")
+        return false;
+    }
+    return true;
+  }
+private:
+#endif
+''' + member)
+    header = _once(header, "set_mobius_total_virial", declaration,
+                   declaration + "\n#ifdef MOBIUS_FP32\n"
+                   "  bool set_mobius_total_virial(bool permitted);\n#endif")
+    if "bool Force::set_mobius_total_virial" not in force:
+        force += '''
+#if defined(GPUMD_MOBIUS) && defined(MOBIUS_FP32)
+bool Force::set_mobius_total_virial(bool permitted)
+{
+  bool enabled = false;
+  for (const auto& potential : potentials) {
+    auto* model = dynamic_cast<Mobius*>(potential.get());
+    if (!model) continue;
+    enabled = permitted && potentials.size() == 1;
+    model->set_total_virial(enabled);
+  }
+  return enabled;
+}
+#endif
+'''
+    run = _once(run, '#include <cstdlib>', '#include <chrono>',
+                '#include <chrono>\n#include <cstdlib>')
+    run = _once(run, "const bool mobius_total_virial", start, start + '''
+#if defined(GPUMD_MOBIUS) && defined(MOBIUS_FP32)
+  // NVE thermo reduces full-system component sums. Keep per-atom virials
+  // for every other ensemble, group-restricted run, or unrecognised action.
+  const char* requested = std::getenv("RUNE_MOBIUS_TOTAL_VIRIAL");
+  const bool mobius_total_virial = requested && std::string(requested) == "1" &&
+      number_of_steps > 1 && integrate.get_type() == EnsembleType::NVE &&
+      integrate.get_fixed_group() == -1 && integrate.get_move_group() == -1 &&
+      measure.mobius_allows_total_virial();
+#endif
+''')
+    run = _once(run, "const bool mobius_total_active", step, '''    measure.pre_force(step, time_step, integrate, group, atom, box, force);
+#if defined(GPUMD_MOBIUS) && defined(MOBIUS_FP32)
+    // Scope permission to exactly this force call. The final step preserves
+    // all atomic values for post-run consumers and later run.in commands.
+    const bool mobius_total_active = mobius_total_virial && step+1<number_of_steps &&
+        force.set_mobius_total_virial(true);
+    if (mobius_total_active && step == 0)
+      printf("Möbius FP32 total virial enabled for interior NVE steps.\\n");
+#endif
+    compute_force();
+#if defined(GPUMD_MOBIUS) && defined(MOBIUS_FP32)
+    if (mobius_total_active) force.set_mobius_total_virial(false);
+#endif''')
+    return force, header, run, measure
+
+
 def install_gpumd(path):
     root = Path(path).resolve()
     native = Path(__file__).with_name("src")
@@ -83,6 +172,11 @@ void Force::check_mobius_heat_current(bool requested)
             raise ValueError("Unsupported GPUMD Run::parse_one_keyword signature.")
         position = matches[0].end()
         run = run[:position] + insertion + run[position:]
+    force, header, run, measure = _total_virial_hook(root, force, header, run)
+    if measure is not None:
+        paths["measure"] = root / "src/measure/measure.cuh"
+        texts["measure"] = paths["measure"].read_text(encoding="utf-8")
+
     cmake = texts["cmake"]
     if 'option(GPUMD_MOBIUS ' not in cmake:
         cmake += '''
@@ -103,11 +197,15 @@ endif()
 '''
     source_files = sorted(native.glob("*.cu")) + sorted(native.glob("*.cuh"))
     required = {"mobius.cu", "mobius.cuh", "kernels.cuh", "network.cu", "descriptor.cu",
-                "message.cu", "equivariant.cu", "force.cu"}
+                "message.cu", "equivariant.cu", "force.cu", "gate_spline.cuh",
+                "earth_descriptor.cuh", "earth_walk.cuh", "zbl.cuh"}
     if not required.issubset({p.name for p in source_files}):
         raise ValueError("The complete native Möbius source set is required before installation.")
     # Validate every patch before changing the explicitly selected source copy.
-    for key, value in {"force": force, "header": header, "run": run, "cmake": cmake}.items():
+    patched = {"force": force, "header": header, "run": run, "cmake": cmake}
+    if measure is not None:
+        patched["measure"] = measure
+    for key, value in patched.items():
         if value != texts[key]:
             paths[key].write_text(value, encoding="utf-8")
     target = root / "src/force/mobius"
@@ -121,6 +219,8 @@ endif()
     (root / "src/makefile_mobius").write_text(
         """# Use only in an independent GPUMD source copy.
 include makefile
+# Match GPUMD's CMake CUDA dialect when Make defaults to C++14.
+override CFLAGS := $(subst -std=c++14,-std=c++17,$(CFLAGS))
 override CFLAGS += -DGPUMD_MOBIUS=1
 MOBIUS_FP32 ?= 0
 ifeq ($(MOBIUS_FP32),1)
@@ -131,12 +231,17 @@ endif
 
 # Rebuild all users of the precision-dependent tensor layout when the flag changes.
 MOBIUS_STAMP := force/mobius/.precision-$(MOBIUS_FP32)
+# A freshly created stamp can share a timestamp with the previous objects.
+# Treat it as phony for the invocation that switches precision.
+ifeq ($(wildcard $(MOBIUS_STAMP)),)
+.PHONY: $(MOBIUS_STAMP)
+endif
 $(MOBIUS_STAMP):
 \t@$(RM) force/mobius/.precision-0 force/mobius/.precision-1
 \t@echo $(MOBIUS_FP32) > $@
 
 MOBIUS_OBJECTS = $(patsubst %.cu,%.o,$(wildcard force/mobius/*.cu))
-$(MOBIUS_OBJECTS) force/force.o: $(wildcard force/mobius/*.cuh) $(MOBIUS_STAMP)
+$(MOBIUS_OBJECTS) force/force.o main_gpumd/run.o: $(wildcard force/mobius/*.cuh) $(MOBIUS_STAMP)
 gpumd: $(MOBIUS_OBJECTS)
 """, encoding="utf-8")
     return root
