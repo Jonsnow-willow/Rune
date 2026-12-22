@@ -17,6 +17,8 @@ public:
   bool supports_heat_current() const {
     return model_.i("state_l_max") == 0 && model_.i("message_layers") == 0;
   }
+  // Only the GPUMD run driver grants permission for an aggregate virial.
+  void set_total_virial(bool permitted) { total_virial_=permitted; }
   const mobius_native::ScratchStats& scratch_stats() const { return scratch_->stats(); }
   const NeighborStats& neighbor_stats() const { return neighbor_stats_; }
 
@@ -30,7 +32,10 @@ private:
   GPU_Vector<int> candidate_counts_, candidate_offsets_, candidate_neighbors_;
   GPU_Vector<double> reference_position_;
   mobius_native::Buffer<int> rebuild_;
+  bool spatial_ = false, recompute_gates_ = false;
   bool candidate_valid_ = false;
+  bool total_virial_ = false;
+  int active_count_ = -1;
   double reference_box_[9] = {};
   int reference_pbc_[3] = {};
   NeighborStats neighbor_stats_;

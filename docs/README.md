@@ -11,6 +11,7 @@ and training configurations. Commands are written for the project root.
 | Train, fine-tune, and continue a run | [Training](training.md) |
 | Configure a Möbius run in `rune.toml` | [Configuration](configuration.md) |
 | Export a potential and run it in GPUMD | [Deployment](deployment.md) |
+| Compare FP32 throughput and memory use | [GPUMD benchmarks](gpumd-benchmarks.md) |
 | Understand the software and four Möbius architectures | [Architecture](architecture.md) |
 
 The [model catalog](../models/README.md) compares Earth, Mars, Moon and Titan

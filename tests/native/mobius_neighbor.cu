@@ -91,6 +91,13 @@ int main(int argc, char** argv) {
       output.flush();
       require(bool(output), "Cannot write harness output");
     }
+    const auto& scratch = model.scratch_stats();
+    require(scratch.peak_reserved_bytes >= scratch.peak_live_bytes &&
+            scratch.peak_reserved_bytes >= scratch.live_bytes + scratch.cached_bytes,
+            "Inconsistent scratch memory counters");
+    std::cout << "Scratch peak live bytes " << scratch.peak_live_bytes
+              << ", peak reserved bytes " << scratch.peak_reserved_bytes
+              << ", final cached bytes " << scratch.cached_bytes << '\n';
     std::string trailing;
     require(!(input >> trailing), "Trailing input data");
     return 0;

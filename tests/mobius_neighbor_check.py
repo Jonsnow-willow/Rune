@@ -1,8 +1,9 @@
 """Direct native E/F/virial and neighbor-cache regression; no MD integration.
 
-python mobius_neighbor_harness.py --repo /path/to/Rune \
+python tests/mobius_neighbor_check.py --repo /path/to/Rune \
     --binary /path/to/mobius_neighbor_harness --output /path/to/new/result-folder
 
+Add --fp32 for a single-precision harness.
 Add --prepare-only to export inputs and compute CPU references without GPU work.
 The default four small, fixed models exercise the same compiled implementation.
 """
@@ -80,6 +81,12 @@ def frames_for_test():
     atoms.set_pbc(True)
     add("return_to_large_box_after_small_path", "build")
     add("reuse_after_small_path_rebuild", "reuse")
+    # Swap horizontal and vertical bonds across 3.8 Å. Each atom keeps one
+    # edge, so the same CSR offsets must work with new neighbor identities.
+    atoms.positions = [[4., 4., 4.], [7.7, 4., 4.], [4., 7.9, 4.], [7.7, 7.9, 4.]]
+    add("horizontal_bonds", "build")
+    atoms.positions = [[4., 4., 4.], [7.9, 4., 4.], [4., 7.7, 4.], [7.9, 7.7, 4.]]
+    add("vertical_bonds_same_row_lengths", "reuse")
     return records
 
 
@@ -117,6 +124,7 @@ def main():
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--fp32", action="store_true", help="Check a single-precision harness")
     modes = ("local-invariant", "local-angular", "scalar-state-messages", "angular-state-messages")
     parser.add_argument("--modes", nargs="+", choices=modes, default=modes)
     args = parser.parse_args()
@@ -133,6 +141,10 @@ def main():
     frames = frames_for_test()
     summary = {"precision": "float64", "rtol": 2e-9, "atol": 2e-9,
                "frames_per_mode": len(frames), "prepared_only": args.prepare_only, "modes": {}}
+    tolerances = helpers.FP32_TOLERANCES if args.fp32 else helpers.FP64_TOLERANCES
+    if args.fp32:
+        summary = {"precision": "float32", "tolerances": tolerances, "frames_per_mode": len(frames),
+                   "prepared_only": args.prepare_only, "modes": {}}
     delta_for = {"build": [1, 0, 0], "reuse": [0, 1, 0], "small": [0, 0, 1]}
     # Raw GPUMD virial order: xx yy zz xy xz yz yx zx zy.
     rows = np.asarray([0, 1, 2, 0, 0, 1, 1, 2, 2])
@@ -180,7 +192,8 @@ def main():
                 error = float(np.max(np.abs(native-reference)))
                 mode_errors[key] = max(mode_errors[key], error)
                 frame_errors[key] = error
-                np.testing.assert_allclose(native, reference, rtol=2e-9, atol=2e-9,
+                rtol, atol = tolerances["virial" if key == "total_virial" else key]
+                np.testing.assert_allclose(native, reference, rtol=rtol, atol=atol,
                                            err_msg=f"{mode} frame {index} {label} {key}")
             manifest[index].update(stats=stats.tolist(), errors=frame_errors)
         summary["modes"][mode] = {"passed": True, "errors": mode_errors,
