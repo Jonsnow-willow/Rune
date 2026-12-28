@@ -22,7 +22,7 @@ from test_mobius_export import _read_export
 
 
 class SmoothMessageCutoffTests(unittest.TestCase):
-    def test_disabled_preserves_checkpoint_identity_and_export(self):
+    def test_disabled_preserves_checkpoint_and_export_metadata(self):
         original = _params()
         self.assertNotIn("smooth_message_cutoff", original)
         self.assertNotIn("message_support_limit", original)
@@ -30,6 +30,8 @@ class SmoothMessageCutoffTests(unittest.TestCase):
         ints, reals, _ = export_data(_model("cpu"))
         self.assertNotIn("smooth_message_cutoff", ints)
         self.assertNotIn("message_support_limit", reals)
+
+    def test_invalid_settings(self):
         for changes in (
             {"smooth_message_cutoff": 1},
             {"smooth_message_cutoff": True, "message_layers": 0},
@@ -45,8 +47,14 @@ class SmoothMessageCutoffTests(unittest.TestCase):
         model = _model("cpu", smooth_message_cutoff=True, message_support_limit=2.0).eval()
         with TemporaryDirectory() as directory:
             path = Path(directory) / "smooth.pt"
-            torch.save(dict(plugin={"name": plugin.PLUGIN_NAME}, model_params=model.params,
-                            model_state_dict=model.state_dict()), path)
+            torch.save(
+                {
+                    "plugin": {"name": plugin.PLUGIN_NAME},
+                    "model_params": model.params,
+                    "model_state_dict": model.state_dict(),
+                },
+                path,
+            )
             restored = plugin.load_model(path).eval()
             torch.testing.assert_close(restored(_batch("cpu")), model(_batch("cpu")))
             exported = plugin.export_model(restored, path.with_suffix(".txt"))
@@ -56,27 +64,33 @@ class SmoothMessageCutoffTests(unittest.TestCase):
             for key, value in model.state_dict().items():
                 torch.testing.assert_close(tensors[key], value, rtol=0, atol=0)
 
-    def test_support_is_per_center_and_only_scales_normalized_scalars(self):
+    def test_support_scales_each_center_after_normalization(self):
         for order in (0, 2):
             with self.subTest(order=order):
-                model = _model("cpu", state_l_max=order, smooth_message_cutoff=True,
-                               message_support_limit=0.5)
+                model = _model(
+                    "cpu", state_l_max=order, smooth_message_cutoff=True, message_support_limit=0.5
+                )
                 block = model.message_blocks[0]
                 hidden = torch.randn(4, model.hidden_dim, dtype=torch.float64)
-                scalar = torch.randn_like(hidden)
-                width = block.update[0].in_features - model.hidden_dim
-                norms = torch.rand(4, width, dtype=hidden.dtype)
                 center = torch.tensor([0, 1, 0, 2])
+                neighbor = torch.tensor([1, 2, 3, 0])
                 cutoff = hidden.new_tensor([0.3, 0.9, 0.4, 0.0], requires_grad=True)
+                # Hold the gates fixed to isolate the envelope derivative.
+                gates = hidden.new_ones((4, block.message_groups))
+                actual = block._scalar_message(hidden, center, neighbor, gates, cutoff)
+                values = block.value_projection(hidden)
+                aggregate = torch.stack(
+                    (values[1] + values[3], values[2], values[0], torch.zeros_like(values[0]))
+                )
                 # Atom 0 has t = (0.3² + 0.4²)/0.5. Atom 1 saturates.
                 # Atoms 2 and 3 have a zero-weight edge and no edge, respectively.
                 weight = hidden.new_tensor([0.875, 1.0, 0.0, 0.0])
-                expected = block.message_norm(scalar) * weight[:, None]
-                actual = block._update_hidden(hidden, scalar, norms, center, cutoff)
-                torch.testing.assert_close(actual, hidden + block.update(torch.cat((expected, norms), -1)))
+                normalized = block.message_norm(aggregate)
+                torch.testing.assert_close(actual, normalized * weight[:, None])
+                # At t = 0.5 and limit = 0.5, dg/dc = 3c on the two edges of atom 0.
                 grad, = torch.autograd.grad(actual.sum(), cutoff)
-                torch.testing.assert_close(grad[[1, 3]], grad.new_zeros(2))
-                self.assertGreater(grad[0].abs().item(), 0)
+                expected_grad = normalized[0].sum() * cutoff.new_tensor([0.9, 0.0, 1.2, 0.0])
+                torch.testing.assert_close(grad, expected_grad)
 
     def test_last_neighbor_decay_and_energy_difference(self):
         device = _device()
@@ -124,7 +138,9 @@ class SmoothMessageCutoffTests(unittest.TestCase):
                 reflected = model(_transform(batch, reflection))
                 torch.testing.assert_close(reflected["energy"], result["energy"])
                 torch.testing.assert_close(reflected["forces"], result["forces"] @ reflection.T)
-                _check_force_loss_parameter_gradients_match_complete_geometry_graph(device, **options)
+                _check_force_loss_parameter_gradients_match_complete_geometry_graph(
+                    device, **options
+                )
 
 
 if __name__ == "__main__":

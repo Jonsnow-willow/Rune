@@ -84,10 +84,11 @@ def validate_interaction_params(params: Mapping) -> None:
         raise ValueError("smooth_message_cutoff must be a boolean.")
     if smooth and not layers:
         raise ValueError("smooth_message_cutoff requires positive message_layers.")
-    limit = params.get("message_support_limit", 1.0)
+    default_limit = NETWORK_DEFAULTS["message_support_limit"]
+    limit = params.get("message_support_limit", default_limit)
     if type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0:
         raise ValueError("message_support_limit must be finite and positive.")
-    if not smooth and limit != 1.0:
+    if not smooth and limit != default_limit:
         raise ValueError("A custom message_support_limit requires smooth_message_cutoff.")
     channels = params["angular_channels"]
     if type(channels) is not int or channels < 0 or (order > 0 and channels == 0):

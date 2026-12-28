@@ -233,19 +233,8 @@ Tensor linear(const Tensor& x, const Tensor& weight, const Tensor& bias = Tensor
 Tensor linear_backward(const Tensor& dy, const Tensor& weight);
 Tensor activate(const Tensor& x, int kind);
 Tensor activate_backward(const Tensor& x, const Tensor& dy, int kind);
-struct MessageSupport {
-  const int* offsets = nullptr;
-  const Real* cutoff = nullptr;
-  Real limit = kZero;
-  Real* dcutoff = nullptr;
-};
-inline MessageSupport message_support(const Model& m, const Edges& e, Real* dcutoff = nullptr) {
-  if (!e.count || !m.i("smooth_message_cutoff")) return {};
-  return {e.offsets.data(), e.message_cutoff.data(), Real(m.r("message_support_limit")), dcutoff};
-}
-Tensor norm(const Tensor& x, const Tensor& weight, Real eps, MessageSupport support = {});
-Tensor norm_backward(const Tensor& x, const Tensor& dy, const Tensor& weight, Real eps,
-                     MessageSupport support = {});
+Tensor norm(const Tensor& x, const Tensor& weight, Real eps);
+Tensor norm_backward(const Tensor& x, const Tensor& dy, const Tensor& weight, Real eps);
 Tensor add(const Tensor& a, const Tensor& b);
 void add_inplace(Tensor& target, const Tensor& source);
 Tensor concat(const std::vector<Tensor>& parts);
@@ -283,6 +272,9 @@ Tensor scalar_aggregate(const Edges&, const Tensor& gate_logits, const Tensor& c
 void scalar_aggregate_backward(const Edges&, const Tensor& logits, const Tensor& cutoff,
                               const Tensor& values, const Tensor& d_sum, Tensor& d_logits,
                               Tensor& d_cutoff, Tensor& d_values);
+Tensor message_norm(const Model&, const std::string& prefix, const Edges&, const Tensor& sum);
+Tensor message_norm_backward(const Model&, const std::string& prefix, const Edges&,
+                             const Tensor& sum, const Tensor& dy, Tensor& d_cutoff);
 Tensor vector_aggregate(const Edges&, const Tensor& logits, const EdgeGeometry&,
                         const Tensor& source, const Tensor& mix);
 void vector_aggregate_backward(const Edges&, const Tensor& logits, const EdgeGeometry&,

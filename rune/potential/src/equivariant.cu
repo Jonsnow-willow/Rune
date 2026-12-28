@@ -272,8 +272,7 @@ void equivariant_forward(const Model& m,const std::string& p,const Edges& e,
       c.new_direction.data(),invariants.data()); launch_check();
   }
   {
-    Tensor message=norm(c.scalar_sum,m.t(p+".message_norm.weight"),eps,message_support(m,e));
-    Tensor update_input=concat({message,invariants});
+    Tensor update_input=concat({message_norm(m,p,e,c.scalar_sum),invariants});
     c.update_pre=linear(update_input,m.t(p+".update.0.weight"),m.t(p+".update.0.bias"));
   }
   Tensor update_active=activate(c.update_pre,activation);
@@ -300,8 +299,7 @@ void equivariant_backward(const Model& m,const std::string& p,const Edges& e,
   previous_dh=dhidden;
   if(!e.count) return;
   Tensor dcutoff(e.count,1);
-  Tensor dsum=norm_backward(c.scalar_sum,slice(dinput,0,dhidden.cols),m.t(p+".message_norm.weight"),
-                            eps,message_support(m,e,dcutoff.data()));
+  Tensor dsum=message_norm_backward(m,p,e,c.scalar_sum,slice(dinput,0,dhidden.cols),dcutoff);
   Tensor dlogits(e.count,c.group_logits.cols,Init::uninitialized);
   Tensor dvalues(e.atoms,c.values.cols);
   scalar_aggregate_backward(e,c.group_logits,c.geometry.cutoff,c.values,dsum,dlogits,dcutoff,dvalues);
