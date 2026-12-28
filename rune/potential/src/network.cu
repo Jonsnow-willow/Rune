@@ -67,9 +67,9 @@ __device__ __forceinline__ double warp_sum_double(double value) {
     value += __shfl_down_sync(0xffffffffu, value, offset);
   return value;
 }
-template <bool backward>
+template <bool backward, bool smooth = false>
 __global__ void norm_kernel(int rows, int width, const Real* x, const Real* dy,
-                            const Real* weight, Real eps, Real* y) {
+                            const Real* weight, Real eps, Real* y, MessageSupport support) {
   const int row = blockIdx.x * rows_per_block + threadIdx.x / warp_width;
   const int lane = threadIdx.x % warp_width;
   // The decision is uniform within each warp, so all shuffle participants live.
@@ -86,9 +86,30 @@ __global__ void norm_kernel(int rows, int width, const Real* x, const Real* dy,
   if (!lane) s = kOne/sqrt(square/width+eps);
   s = __shfl_sync(0xffffffffu, s, 0);
   if (backward) dot = __shfl_sync(0xffffffffu, dot, 0);
+  Real envelope = kOne;
+  if (smooth) {
+    // Each warp owns one center and its contiguous range of directed edges.
+    const int begin = support.offsets[row], end = support.offsets[row+1];
+    Real sum = kZero;
+    for (int e=begin+lane; e<end; e+=warp_width) {
+      const Real fc = support.cutoff[e];
+      sum += fc*fc;
+    }
+    sum = warp_sum(sum);
+    const Real t = fmin(kOne, __shfl_sync(0xffffffffu, sum, 0) / support.limit);
+    envelope = t * (Real(3) + t * (t - Real(3)));
+    if (backward && t < kOne) {
+      // s*dot is dE/d(envelope). Scalar and angular gates add their
+      // own cutoff derivatives to this zero-initialized buffer later.
+      const Real factor = s*dot * Real(6) * (kOne-t)*(kOne-t) / support.limit;
+      for (int e=begin+lane; e<end; e+=warp_width)
+        support.dcutoff[e] = factor * support.cutoff[e];
+    }
+  }
   for (int c=lane; c<width; c+=warp_width) {
     int k = row*width+c;
-    y[k] = backward ? s*weight[c]*dy[k] - x[k]*s*s*s*dot/width : x[k]*s*weight[c];
+    const Real value = backward ? s*weight[c]*dy[k] - x[k]*s*s*s*dot/width : x[k]*s*weight[c];
+    y[k] = smooth ? envelope*value : value;
   }
 }
 __global__ void copy_columns_kernel(int rows, int width, int src_width, int src_start,
@@ -185,18 +206,26 @@ Tensor activate_backward(const Tensor& x,const Tensor& dy,int kind) {
   if(y.size()) activation_kernel<<<(y.size()+threads-1)/threads,threads>>>(y.size(),x.data(),dy.data(),kind,y.data());
   launch_check(); return y;
 }
-Tensor norm(const Tensor& x,const Tensor& w,Real eps) {
+template <bool backward>
+static Tensor apply_norm(const Tensor& x, const Real* dy, const Tensor& w, Real eps,
+                         MessageSupport support) {
   if(w.size()!=size_t(x.cols) || !x.cols) throw std::runtime_error("Möbius norm dimension mismatch");
   Tensor y(x.rows,x.cols,Init::uninitialized);
-  if(x.rows) norm_kernel<false><<<(x.rows+rows_per_block-1)/rows_per_block,threads>>>(x.rows,x.cols,x.data(),nullptr,w.data(),eps,y.data());
+  if (!x.rows) return y;
+  const int grid = (x.rows+rows_per_block-1)/rows_per_block;
+  if (support.cutoff)
+    norm_kernel<backward,true><<<grid,threads>>>(x.rows,x.cols,x.data(),dy,w.data(),eps,y.data(),support);
+  else
+    norm_kernel<backward><<<grid,threads>>>(x.rows,x.cols,x.data(),dy,w.data(),eps,y.data(),support);
   launch_check(); return y;
 }
-Tensor norm_backward(const Tensor& x,const Tensor& dy,const Tensor& w,Real eps) {
+Tensor norm(const Tensor& x, const Tensor& w, Real eps, MessageSupport support) {
+  return apply_norm<false>(x, nullptr, w, eps, support);
+}
+Tensor norm_backward(const Tensor& x, const Tensor& dy, const Tensor& w, Real eps,
+                     MessageSupport support) {
   same_shape(x,dy);
-  if(w.size()!=size_t(x.cols) || !x.cols) throw std::runtime_error("Möbius norm backward dimension mismatch");
-  Tensor y(x.rows,x.cols,Init::uninitialized);
-  if(x.rows) norm_kernel<true><<<(x.rows+rows_per_block-1)/rows_per_block,threads>>>(x.rows,x.cols,x.data(),dy.data(),w.data(),eps,y.data());
-  launch_check(); return y;
+  return apply_norm<true>(x, dy.data(), w, eps, support);
 }
 Tensor add(const Tensor& a,const Tensor& b) {
   same_shape(a,b); Tensor y(a.rows,a.cols,Init::uninitialized);

@@ -233,6 +233,21 @@ class GPUMDRuns:
             (path / "errors.json").write_text(json.dumps(errors, indent=2)+"\n")
             return errors
 
+    def check_smooth_message_cutoff(self, **options):
+        # A saturated center, sparse pairs on both sides of the message
+        # cutoff (inside the radial cutoff), and an isolated atom.
+        atoms = Atoms("FeC" * 5, positions=[
+            [3., 3., 3.], [4.1, 3., 3.], [3., 4.2, 3.],
+            [3., 10., 3.], [5.25, 10., 3.],
+            [3., 17., 3.], [5.99, 17., 3.],
+            [3., 24., 3.], [6.1, 24., 3.], [15., 15., 15.],
+        ], cell=[32., 32., 32.], pbc=True)
+        for mode in ("scalar-state-messages", "angular-state-messages"):
+            with self.subTest(mode=mode):
+                model = model_for(mode, smooth_message_cutoff=True,
+                                  message_support_limit=0.5, message_cutoff=3.0)
+                self.run_model(model, atoms, mode+"-smooth", **options)
+
     @staticmethod
     def small_atoms():
         return Atoms("FeCFeC", scaled_positions=[[.10,.13,.22],[.82,.21,.37],
@@ -242,6 +257,19 @@ class GPUMDRuns:
 
 @unittest.skipUnless(os.environ.get("RUNE_GPUMD_BINARY"), "RUNE_GPUMD_BINARY is not configured")
 class NativeGPUMDTests(GPUMDRuns, unittest.TestCase):
+    def test_smooth_message_cutoff(self):
+        self.check_smooth_message_cutoff()
+
+    def test_invalid_smoothing_metadata(self):
+        model = model_for("angular-state-messages", smooth_message_cutoff=True)
+        for field, value in (("smooth_message_cutoff", 2), ("message_support_limit", 0)):
+            with self.subTest(field=field):
+                output = self.run_model(
+                    model, self.small_atoms(), f"invalid-{field}", expect_failure=True,
+                    edit_model_text=lambda text: text.replace(f"\n{field} 1\n", f"\n{field} {value}\n"),
+                )
+                self.assertIn(field, output)
+
     def test_cached_neighbor_rebuilds_and_geometry_frames(self):
         # Direct frames cover cell/PBC/type changes that fixed-cell NVE cannot.
         source = Path(os.environ["RUNE_GPUMD_BINARY"]).resolve().parent
@@ -504,6 +532,10 @@ class NativeGPUMDFP32Tests(GPUMDRuns, unittest.TestCase):
     The harness does not configure or build GPUMD; point both variables at
     executables built from one installed copy, one per precision.
     """
+
+    def test_smooth_message_cutoff_in_single_precision(self):
+        self.check_smooth_message_cutoff(binary=os.environ["RUNE_GPUMD_FP32_BINARY"],
+                                         tolerances=FP32_TOLERANCES, precision="single")
 
     def test_modes_match_reference_within_single_precision(self):
         for mode in ARCHITECTURES:

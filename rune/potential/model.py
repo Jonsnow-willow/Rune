@@ -204,6 +204,8 @@ class Mobius(nn.Module):
             activation=self.activation,
             norm_eps=self.norm_eps,
         )
+        if self.params.get("smooth_message_cutoff", False):
+            message_params["support_limit"] = float(self.params.get("message_support_limit", 1.0))
         if self.uses_angular_state:
             self.direction_encoder = DirectionEncoder(
                 self.n_desc_angular, self.angular_channels, self.state_l_max

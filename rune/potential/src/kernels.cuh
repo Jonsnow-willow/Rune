@@ -233,8 +233,19 @@ Tensor linear(const Tensor& x, const Tensor& weight, const Tensor& bias = Tensor
 Tensor linear_backward(const Tensor& dy, const Tensor& weight);
 Tensor activate(const Tensor& x, int kind);
 Tensor activate_backward(const Tensor& x, const Tensor& dy, int kind);
-Tensor norm(const Tensor& x, const Tensor& weight, Real eps);
-Tensor norm_backward(const Tensor& x, const Tensor& dy, const Tensor& weight, Real eps);
+struct MessageSupport {
+  const int* offsets = nullptr;
+  const Real* cutoff = nullptr;
+  Real limit = kZero;
+  Real* dcutoff = nullptr;
+};
+inline MessageSupport message_support(const Model& m, const Edges& e, Real* dcutoff = nullptr) {
+  if (!e.count || !m.i("smooth_message_cutoff")) return {};
+  return {e.offsets.data(), e.message_cutoff.data(), Real(m.r("message_support_limit")), dcutoff};
+}
+Tensor norm(const Tensor& x, const Tensor& weight, Real eps, MessageSupport support = {});
+Tensor norm_backward(const Tensor& x, const Tensor& dy, const Tensor& weight, Real eps,
+                     MessageSupport support = {});
 Tensor add(const Tensor& a, const Tensor& b);
 void add_inplace(Tensor& target, const Tensor& source);
 Tensor concat(const std::vector<Tensor>& parts);

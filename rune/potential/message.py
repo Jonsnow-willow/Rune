@@ -26,6 +26,7 @@ class _ScalarMessageBlock(nn.Module):
         cutoff: float,
         activation: str,
         norm_eps: float,
+        support_limit: float | None = None,
     ):
         super().__init__()
         if message_groups <= 0:
@@ -51,6 +52,7 @@ class _ScalarMessageBlock(nn.Module):
         self.angular_channels = int(angular_channels)
         self.basis_size = int(basis_size)
         self.cutoff = float(cutoff)
+        self.support_limit = support_limit
         self.n_elements = int(n_elements)
 
         self.input_norm = RMSNorm(hidden_dim, eps=norm_eps)
@@ -138,9 +140,24 @@ class _ScalarMessageBlock(nn.Module):
         return torch.zeros_like(hidden) + dependency
 
     def _update_hidden(
-        self, hidden: torch.Tensor, scalar_message: torch.Tensor, invariants: torch.Tensor
+        self,
+        hidden: torch.Tensor,
+        scalar_message: torch.Tensor,
+        invariants: torch.Tensor,
+        center: torch.Tensor,
+        cutoff: torch.Tensor | None,
     ) -> torch.Tensor:
-        update_input = torch.cat((self.message_norm(scalar_message), invariants), dim=-1)
+        message = self.message_norm(scalar_message)
+        if self.support_limit is not None and cutoff is not None:
+            # RMSNorm can cancel the decay of an isolated edge. Restore it
+            # after normalization, keeping the support in the force graph.
+            support = cutoff.new_zeros(hidden.shape[0])
+            support.index_add_(0, center, cutoff.square())
+            t = (support / self.support_limit).clamp_max(1.0)
+            # 1 - (1 - t)^3, stable for small t and C2 at saturation.
+            envelope = t * (3.0 + t * (t - 3.0))
+            message = message * envelope[:, None]
+        update_input = torch.cat((message, invariants), dim=-1)
         return hidden + self.update(update_input)
 
 
@@ -189,7 +206,7 @@ class MessageBlock(_ScalarMessageBlock):
         if center.numel() == 0:
             scalar = self._empty_scalar_message(hidden)
             invariants = hidden.new_zeros((n_atoms, self.angular_channels))
-            return self._update_hidden(hidden, scalar, invariants)
+            return self._update_hidden(hidden, scalar, invariants, center, None)
 
         normalized = self.input_norm(hidden)
         distances = torch.linalg.norm(vectors, dim=-1)
@@ -218,7 +235,7 @@ class MessageBlock(_ScalarMessageBlock):
             invariants = mixed.square().sum(dim=-1)
         else:
             invariants = hidden.new_empty((n_atoms, 0))
-        return self._update_hidden(hidden, scalar, invariants)
+        return self._update_hidden(hidden, scalar, invariants, center, cutoff)
 
 
 class AngularStateMessageBlock(_ScalarMessageBlock):
@@ -294,7 +311,7 @@ class AngularStateMessageBlock(_ScalarMessageBlock):
             transport, injection = parts[: self.l_max], parts[self.l_max :]
 
             updated = []
-            cutoff = cutoff.view(-1, 1, 1)
+            direction_cutoff = cutoff.view(-1, 1, 1)
             for index, (state, basis, mix) in enumerate(zip(states, bases, self.direction_mix)):
                 mixed = mix(state.transpose(1, 2)).transpose(1, 2).contiguous()
                 if use_transport and index < MAX_FUSED_ORDER:
@@ -310,11 +327,12 @@ class AngularStateMessageBlock(_ScalarMessageBlock):
                 # The shared gate tensor already includes the cutoff if lower
                 # orders used transport. Apply it exactly once at higher orders.
                 if not use_transport:
-                    message = cutoff * message
+                    message = direction_cutoff * message
                 updated.append(state.index_add(0, center, message))
         else:
             scalar = self._empty_scalar_message(hidden)
+            cutoff = None
             updated = states
 
         norms = torch.cat([state.square().sum(dim=-1) for state in updated], dim=-1)
-        return self._update_hidden(hidden, scalar, norms), torch.cat(updated, dim=-1)
+        return self._update_hidden(hidden, scalar, norms, center, cutoff), torch.cat(updated, dim=-1)

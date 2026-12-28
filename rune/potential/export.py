@@ -98,6 +98,10 @@ def export_data(model):
     )
     reals = {name: float(params[name]) for name in
              ("rcut_radial", "rcut_angular", "message_cutoff", "norm_eps")}
+    # Preserve legacy exports. Older native readers reject the new metadata.
+    if params.get("smooth_message_cutoff", False):
+        ints["smooth_message_cutoff"] = 1
+        reals["message_support_limit"] = float(params.get("message_support_limit", 1.0))
     reals.update(zbl_rc_inner=model.zbl.rc_inner if model.zbl else 0.0,
                  zbl_rc_outer=model.zbl.rc_outer if model.zbl else 0.0)
     if not all(math.isfinite(value) for value in reals.values()):

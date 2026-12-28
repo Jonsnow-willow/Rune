@@ -90,6 +90,30 @@ per-order harmonic injection. The archived Möbius-OAM EQ checkpoint and
 checkpoints trained with the earlier Cartesian first-order injection use
 different kernels.
 
+### Optional smoothing after message normalization
+
+For models with positive `message_layers`, add these settings to
+`[model.params]` when training a new model.
+
+```toml
+smooth_message_cutoff = true  # default false
+message_support_limit = 1.0   # positive, in squared cutoff weights
+```
+
+With few neighbors, RMS normalization can cancel the decay of the aggregated
+scalar message until very close to the cutoff. This can produce a large
+force just inside the cutoff even when the force vanishes at the boundary.
+In each layer, let `c_ij` be the existing cosine cutoff weight and set
+`t_i = min(sum_j(c_ij²) / message_support_limit, 1)`. Multiply the normalized
+scalar message by `1 - (1 - t_i)³` before the scalar update. The multiplier
+and its first two derivatives match the constant branch at saturation.
+Vector and angular messages keep their original edge weights.
+
+The multiplier can also affect intermediate distances in sparse environments.
+Train and validate with the intended setting, including checks of dissociation
+curves. Checkpoints and [GPUMD exports](deployment.md) preserve the setting.
+Existing models keep their original behavior.
+
 ## Shared sections and defaults
 
 The model plugin resolves `[model.params]`. The following common settings are

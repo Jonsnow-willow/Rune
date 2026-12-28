@@ -39,6 +39,12 @@ from two integer fields and checks the corresponding weights.
 | Moon | 0 | 2 | `runs/gpumd/moon/` |
 | Titan | 4 | 2 | `runs/gpumd/titan/` |
 
+For models trained with [message smoothing](configuration.md#optional-smoothing-after-message-normalization),
+`mobius.txt` includes `smooth_message_cutoff` and `message_support_limit`.
+Both FP64 and FP32 builds apply the multiplier and its force derivative.
+Older adapters reject these extra fields. With smoothing off, the export
+format stays unchanged.
+
 Use the exporter and native adapter from the same RUNE checkout. When updating
 a deployment, regenerate `mobius.txt` from the checkpoint and rebuild GPUMD in
 a clean source tree. The checkpoint itself stays unchanged.
