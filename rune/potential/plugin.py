@@ -21,6 +21,10 @@ PLUGIN_NAME = "mobius-force-field"
 def resolve_params(values: dict) -> dict:
     resolved = _resolve_descriptor_config(values)
     validate_interaction_params(resolved)
+    if not resolved["smooth_message_cutoff"]:
+        # Resuming a run compares the complete resolved checkpoint configuration.
+        resolved.pop("smooth_message_cutoff")
+        resolved.pop("message_support_limit")
     validate_second_order_invariants(
         resolved["l_max"], has_q_222=resolved["has_q_222"], has_q_112=resolved["has_q_112"]
     )

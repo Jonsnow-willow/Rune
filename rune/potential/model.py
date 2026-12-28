@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 from ase.data import atomic_numbers
 
-from .architecture import validate_interaction_params
+from .architecture import NETWORK_DEFAULTS, validate_interaction_params
 from .descriptor import Descriptor
 from .equivariant import DirectionEncoder, LocalEquivariantUpdate
 from .fusion import configure_messages, kernel_report
@@ -193,6 +193,12 @@ class Mobius(nn.Module):
             )
         self.params["message_basis_size"] = message_basis_size
         self.params["message_cutoff"] = message_cutoff
+        self.message_support_limit = None
+        if self.params.get("smooth_message_cutoff", False):
+            self.message_support_limit = float(
+                self.params.get("message_support_limit", NETWORK_DEFAULTS["message_support_limit"])
+            )
+            self.params["message_support_limit"] = self.message_support_limit
         message_params = dict(
             hidden_dim=self.hidden_dim,
             message_dim=self.message_dim,
@@ -201,6 +207,7 @@ class Mobius(nn.Module):
             n_elements=self.n_elements,
             basis_size=message_basis_size,
             cutoff=message_cutoff,
+            support_limit=self.message_support_limit,
             activation=self.activation,
             norm_eps=self.norm_eps,
         )

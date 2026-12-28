@@ -29,12 +29,14 @@ void validate_architecture(const Model& model) {
       "hidden_dim", "blocks", "ffn_dim", "message_layers", "message_dim", "pair_dim",
       "message_groups", "state_l_max", "angular_channels", "message_basis_size",
       "max_neighbors_radial", "max_neighbors_angular", "n_types", "num_L", "input_dim",
-      "activation", "zbl_enabled", "zbl_flexible"};
+      "activation", "zbl_enabled", "zbl_flexible", "smooth_message_cutoff"};
   for (const auto& field : model.ints)
     require(fields.count(field.first), "unsupported integer field: "+field.first);
   for (const auto& key : fields)
     require(model.ints.count(key), "missing integer field: "+key);
   const int layers=model.i("message_layers"), order=model.i("state_l_max");
+  const int smooth=model.i("smooth_message_cutoff");
+  require(smooth==0 || (smooth==1 && layers>0), "invalid smooth_message_cutoff");
   const int channels=model.i("angular_channels");
   require(layers>=0 && order>=0 && order<=model.i("l_max") && channels>=0 && (!order || channels>0),
           "invalid message layers, state order or angular channels");
@@ -58,6 +60,8 @@ Model read_model(const char* path) {
     require(bool(in >> key >> value), "invalid integer metadata");
     require(model.ints.emplace(key, value).second, "duplicate integer metadata");
   }
+  // Existing files have no smoothing metadata.
+  model.ints.emplace("smooth_message_cutoff", 0);
   validate_architecture(model);
   expect(in, "reals");
   require(bool(in >> count) && count > 0 && count < 1000, "invalid real metadata count");
@@ -66,12 +70,18 @@ Model read_model(const char* path) {
     require(bool(in >> key >> value) && std::isfinite(value), "invalid real metadata");
     require(model.reals.emplace(key, value).second, "duplicate real metadata");
   }
-  const std::set<std::string> real_fields = {
+  std::set<std::string> real_fields = {
       "rcut_radial", "rcut_angular", "message_cutoff", "norm_eps", "zbl_rc_inner", "zbl_rc_outer"};
+  if (model.i("smooth_message_cutoff")) real_fields.insert("message_support_limit");
   for (const auto& field : model.reals)
     require(real_fields.count(field.first), "unsupported real field: "+field.first);
   for (const auto& key : real_fields)
     require(model.reals.count(key), "missing real field: "+key);
+  if (model.i("smooth_message_cutoff")) {
+    const double limit = model.r("message_support_limit");
+    require(limit >= std::numeric_limits<Real>::min() && limit <= std::numeric_limits<Real>::max(),
+            "message_support_limit must be positive and within working precision range");
+  }
   expect(in, "tensors");
   require(bool(in >> count) && count > 0 && count < 100000, "invalid tensor count");
   for (int n = 0; n < count; ++n) {

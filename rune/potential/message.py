@@ -26,6 +26,7 @@ class _ScalarMessageBlock(nn.Module):
         cutoff: float,
         activation: str,
         norm_eps: float,
+        support_limit: float | None = None,
     ):
         super().__init__()
         if message_groups <= 0:
@@ -51,6 +52,7 @@ class _ScalarMessageBlock(nn.Module):
         self.angular_channels = int(angular_channels)
         self.basis_size = int(basis_size)
         self.cutoff = float(cutoff)
+        self.support_limit = support_limit
         self.n_elements = int(n_elements)
 
         self.input_norm = RMSNorm(hidden_dim, eps=norm_eps)
@@ -108,6 +110,7 @@ class _ScalarMessageBlock(nn.Module):
         center: torch.Tensor,
         neighbor: torch.Tensor,
         gates: torch.Tensor,
+        cutoff: torch.Tensor,
     ) -> torch.Tensor:
         values = self.value_projection(normalized)
         if (
@@ -116,12 +119,26 @@ class _ScalarMessageBlock(nn.Module):
         ):
             from ._triton_scalar import scalar_message
 
-            return scalar_message(values, gates, center, neighbor)
-        values = values.index_select(0, neighbor)
-        grouped_values = values.reshape(-1, self.message_groups, self.group_width)
-        edge_values = (grouped_values * gates.unsqueeze(-1)).reshape(-1, self.hidden_dim)
-        scalar_message = normalized.new_zeros(normalized.shape)
-        return scalar_message.index_add_(0, center, edge_values)
+            aggregate = scalar_message(values, gates, center, neighbor)
+        else:
+            values = values.index_select(0, neighbor)
+            grouped_values = values.reshape(-1, self.message_groups, self.group_width)
+            edge_values = (grouped_values * gates.unsqueeze(-1)).reshape(-1, self.hidden_dim)
+            aggregate = normalized.new_zeros(normalized.shape)
+            aggregate.index_add_(0, center, edge_values)
+
+        message = self.message_norm(aggregate)
+        if self.support_limit is None:
+            return message
+
+        # RMSNorm can cancel the decay of an isolated edge. Restore it after
+        # normalization and retain the cutoff derivative for force training.
+        support = cutoff.new_zeros(message.shape[0])
+        support.index_add_(0, center, cutoff.square())
+        t = (support / self.support_limit).clamp_max(1.0)
+        # 1 - (1 - t)^3, stable for small t and C2 at saturation.
+        envelope = t * (3.0 + t * (t - 3.0))
+        return message * envelope[:, None]
 
     @staticmethod
     def _can_fuse(x):
@@ -135,12 +152,12 @@ class _ScalarMessageBlock(nn.Module):
     def _empty_scalar_message(self, hidden: torch.Tensor) -> torch.Tensor:
         # Keep the full block in the training graph on ranks with no edges.
         dependency = sum(parameter.reshape(-1)[0] * 0.0 for parameter in self.parameters())
-        return torch.zeros_like(hidden) + dependency
+        return self.message_norm(torch.zeros_like(hidden) + dependency)
 
     def _update_hidden(
         self, hidden: torch.Tensor, scalar_message: torch.Tensor, invariants: torch.Tensor
     ) -> torch.Tensor:
-        update_input = torch.cat((self.message_norm(scalar_message), invariants), dim=-1)
+        update_input = torch.cat((scalar_message, invariants), dim=-1)
         return hidden + self.update(update_input)
 
 
@@ -196,7 +213,7 @@ class MessageBlock(_ScalarMessageBlock):
         unit_vectors = vectors / distances.clamp_min(1.0e-12).unsqueeze(-1)
         edge_hidden, cutoff = self._edge_features(types, center, neighbor, distances)
         scalar_gates, vector_gates = self._gates(edge_hidden, cutoff)
-        scalar = self._scalar_message(normalized, center, neighbor, scalar_gates)
+        scalar = self._scalar_message(normalized, center, neighbor, scalar_gates, cutoff)
         if self.angular_channels:
             source = self.vector_source(normalized)
             if (
@@ -259,7 +276,7 @@ class AngularStateMessageBlock(_ScalarMessageBlock):
             distances = torch.linalg.norm(vectors, dim=-1)
             edge_hidden, cutoff = self._edge_features(types, center, neighbor, distances)
             gates = self.group_gate(edge_hidden).sigmoid() * cutoff.unsqueeze(-1)
-            scalar = self._scalar_message(self.input_norm(hidden), center, neighbor, gates)
+            scalar = self._scalar_message(self.input_norm(hidden), center, neighbor, gates, cutoff)
             # Pack each order once per atom before gathering entire rows per edge.
             states = [state.contiguous() for state in states]
             bases = harmonics.split(widths, dim=-1)

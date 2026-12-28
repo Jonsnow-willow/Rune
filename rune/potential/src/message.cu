@@ -284,7 +284,7 @@ Tensor message_forward(const Model& m,const std::string& p,const Edges& e,
     }
   } else c.scalar_sum=Tensor(e.atoms,hidden.cols);
   {
-    Tensor update_input=concat({norm(c.scalar_sum,m.t(p+".message_norm.weight"),eps),invariants});
+    Tensor update_input=concat({message_norm(m,p,e,c.scalar_sum),invariants});
     c.update_pre=linear(update_input,m.t(p+".update.0.weight"),m.t(p+".update.0.bias"));
   }
   Tensor update_active=activate(c.update_pre,activation);
@@ -300,11 +300,12 @@ Tensor message_backward(const Model& m,const std::string& p,const Edges& e,
   Real eps=m.r("norm_eps");
   Tensor dpre=activate_backward(c.update_pre,linear_backward(dhidden,m.t(p+".update.2.weight")),activation);
   Tensor dinput=linear_backward(dpre,m.t(p+".update.0.weight"));
-  Tensor dsum=norm_backward(c.scalar_sum,slice(dinput,0,dhidden.cols),m.t(p+".message_norm.weight"),eps);
+  Tensor dcutoff(e.count,1);
+  Tensor dsum=message_norm_backward(m,p,e,c.scalar_sum,slice(dinput,0,dhidden.cols),dcutoff);
   Tensor dlogits(e.count,c.group_logits.cols,Init::uninitialized);
   // These derivatives accumulate over groups/neighbors. dunit must also be
   // zero when vector channels are disabled, as geometry backward reads it.
-  Tensor dcutoff(e.count,1),dvalues(e.atoms,c.values.cols);
+  Tensor dvalues(e.atoms,c.values.cols);
   Tensor dunit(e.count,3);
   scalar_aggregate_backward(e,c.group_logits,c.geometry.cutoff,c.values,dsum,dlogits,dcutoff,dvalues);
   Tensor dnormalized=linear_backward(dvalues,m.t(p+".value_projection.weight"));

@@ -272,6 +272,9 @@ Tensor scalar_aggregate(const Edges&, const Tensor& gate_logits, const Tensor& c
 void scalar_aggregate_backward(const Edges&, const Tensor& logits, const Tensor& cutoff,
                               const Tensor& values, const Tensor& d_sum, Tensor& d_logits,
                               Tensor& d_cutoff, Tensor& d_values);
+Tensor message_norm(const Model&, const std::string& prefix, const Edges&, const Tensor& sum);
+Tensor message_norm_backward(const Model&, const std::string& prefix, const Edges&,
+                             const Tensor& sum, const Tensor& dy, Tensor& d_cutoff);
 Tensor vector_aggregate(const Edges&, const Tensor& logits, const EdgeGeometry&,
                         const Tensor& source, const Tensor& mix);
 void vector_aggregate_backward(const Edges&, const Tensor& logits, const EdgeGeometry&,

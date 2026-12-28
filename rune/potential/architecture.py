@@ -1,5 +1,6 @@
 """Validate the interaction settings of a resolved Möbius model."""
 
+import math
 from collections.abc import Mapping
 
 
@@ -34,6 +35,8 @@ NETWORK_DEFAULTS = {
     "message_groups": 8,
     "message_basis_size": None,
     "message_cutoff": None,
+    "smooth_message_cutoff": False,
+    "message_support_limit": 1.0,
     "state_l_max": 0,
     "angular_channels": 8,
     "norm_eps": 1.0e-8,
@@ -76,6 +79,17 @@ def validate_interaction_params(params: Mapping) -> None:
     layers = params["message_layers"]
     if type(layers) is not int or layers < 0:
         raise ValueError("message_layers must be a nonnegative integer.")
+    smooth = params.get("smooth_message_cutoff", False)
+    if type(smooth) is not bool:
+        raise ValueError("smooth_message_cutoff must be a boolean.")
+    if smooth and not layers:
+        raise ValueError("smooth_message_cutoff requires positive message_layers.")
+    default_limit = NETWORK_DEFAULTS["message_support_limit"]
+    limit = params.get("message_support_limit", default_limit)
+    if type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0:
+        raise ValueError("message_support_limit must be finite and positive.")
+    if not smooth and limit != default_limit:
+        raise ValueError("A custom message_support_limit requires smooth_message_cutoff.")
     channels = params["angular_channels"]
     if type(channels) is not int or channels < 0 or (order > 0 and channels == 0):
         raise ValueError("angular_channels must be nonnegative and positive for angular states.")

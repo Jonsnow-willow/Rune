@@ -244,14 +244,16 @@ class FusedMessageTests(unittest.TestCase):
         from test_graph_overlap import _sample
         from test_mobius_equivariant import _model
 
-        for order, depth, channels in (
-            (0, 0, 32), (4, 0, 32), (0, 2, 24),
-            (4, 2, 32), (4, 2, 48), (4, 2, 64),
+        for order, depth, channels, smooth in (
+            (0, 0, 32, False), (4, 0, 32, False), (0, 2, 24, False),
+            (4, 2, 32, False), (4, 2, 48, False), (4, 2, 64, False),
+            (4, 2, 32, True),
         ):
-            with self.subTest(order=order, layers=depth, channels=channels):
+            with self.subTest(order=order, layers=depth, channels=channels, smooth=smooth):
                 model = _model(
                     "cuda", hidden_dim=64, state_l_max=order, message_layers=depth,
                     angular_channels=channels, has_q_112=1, l_max_5body=1,
+                    smooth_message_cutoff=smooth,
                 ).train()
                 eager = copy.deepcopy(model)
                 self.assertTrue(model.enable_triton_descriptors())

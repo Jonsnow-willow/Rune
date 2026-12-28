@@ -67,9 +67,40 @@ __device__ __forceinline__ double warp_sum_double(double value) {
     value += __shfl_down_sync(0xffffffffu, value, offset);
   return value;
 }
+struct MessageSupport {
+  const int* offsets;
+  const Real* cutoff;
+  Real limit;
+  Real* dcutoff;
+};
+MessageSupport message_support(const Model& m, const Edges& e, Real* dcutoff = nullptr) {
+  if (!e.count || !m.i("smooth_message_cutoff")) return {};
+  return {e.offsets.data(), e.message_cutoff.data(), Real(m.r("message_support_limit")), dcutoff};
+}
+// The normalization warp also owns this center's contiguous range of edges.
 template <bool backward>
+__device__ __forceinline__ Real message_envelope(const MessageSupport& support, int row,
+                                                 int lane, Real denvelope) {
+  const int begin = support.offsets[row], end = support.offsets[row+1];
+  Real sum = kZero;
+  for (int e=begin+lane; e<end; e+=warp_width) {
+    const Real fc = support.cutoff[e];
+    sum += fc*fc;
+  }
+  sum = warp_sum(sum);
+  const Real t = fmin(kOne, __shfl_sync(0xffffffffu, sum, 0) / support.limit);
+  if (backward && t < kOne) {
+    // Scalar and angular gates accumulate their derivatives into dcutoff next.
+    const Real factor = denvelope * Real(6) * (kOne-t)*(kOne-t) / support.limit;
+    for (int e=begin+lane; e<end; e+=warp_width)
+      support.dcutoff[e] = factor * support.cutoff[e];
+  }
+  return t * (Real(3) + t * (t - Real(3)));
+}
+
+template <bool backward, bool smooth = false>
 __global__ void norm_kernel(int rows, int width, const Real* x, const Real* dy,
-                            const Real* weight, Real eps, Real* y) {
+                            const Real* weight, Real eps, Real* y, MessageSupport support) {
   const int row = blockIdx.x * rows_per_block + threadIdx.x / warp_width;
   const int lane = threadIdx.x % warp_width;
   // The decision is uniform within each warp, so all shuffle participants live.
@@ -86,10 +117,30 @@ __global__ void norm_kernel(int rows, int width, const Real* x, const Real* dy,
   if (!lane) s = kOne/sqrt(square/width+eps);
   s = __shfl_sync(0xffffffffu, s, 0);
   if (backward) dot = __shfl_sync(0xffffffffu, dot, 0);
+  // The RMSNorm reduction already gives dE/d(envelope) = s * dot.
+  const Real envelope = smooth ? message_envelope<backward>(support, row, lane, s*dot) : kOne;
   for (int c=lane; c<width; c+=warp_width) {
     int k = row*width+c;
-    y[k] = backward ? s*weight[c]*dy[k] - x[k]*s*s*s*dot/width : x[k]*s*weight[c];
+    const Real value = backward ? s*weight[c]*dy[k] - x[k]*s*s*s*dot/width : x[k]*s*weight[c];
+    y[k] = smooth ? envelope*value : value;
   }
+}
+template <bool backward>
+Tensor apply_norm(const Tensor& x, const Tensor& dy, const Tensor& w, Real eps,
+                  MessageSupport support = {}) {
+  if (backward) same_shape(x,dy);
+  if(w.size()!=size_t(x.cols) || !x.cols) throw std::runtime_error("Möbius norm dimension mismatch");
+  Tensor y(x.rows,x.cols,Init::uninitialized);
+  if (!x.rows) return y;
+  const int grid = (x.rows+rows_per_block-1)/rows_per_block;
+  if (support.cutoff) {
+    norm_kernel<backward,true><<<grid,threads>>>(x.rows,x.cols,x.data(),dy.data(),
+        w.data(),eps,y.data(),support);
+  } else {
+    norm_kernel<backward><<<grid,threads>>>(x.rows,x.cols,x.data(),dy.data(),
+        w.data(),eps,y.data(),support);
+  }
+  launch_check(); return y;
 }
 __global__ void copy_columns_kernel(int rows, int width, int src_width, int src_start,
                                     int dst_width, int dst_start,
@@ -185,18 +236,20 @@ Tensor activate_backward(const Tensor& x,const Tensor& dy,int kind) {
   if(y.size()) activation_kernel<<<(y.size()+threads-1)/threads,threads>>>(y.size(),x.data(),dy.data(),kind,y.data());
   launch_check(); return y;
 }
-Tensor norm(const Tensor& x,const Tensor& w,Real eps) {
-  if(w.size()!=size_t(x.cols) || !x.cols) throw std::runtime_error("Möbius norm dimension mismatch");
-  Tensor y(x.rows,x.cols,Init::uninitialized);
-  if(x.rows) norm_kernel<false><<<(x.rows+rows_per_block-1)/rows_per_block,threads>>>(x.rows,x.cols,x.data(),nullptr,w.data(),eps,y.data());
-  launch_check(); return y;
+Tensor norm(const Tensor& x, const Tensor& w, Real eps) {
+  return apply_norm<false>(x, Tensor(), w, eps);
 }
-Tensor norm_backward(const Tensor& x,const Tensor& dy,const Tensor& w,Real eps) {
-  same_shape(x,dy);
-  if(w.size()!=size_t(x.cols) || !x.cols) throw std::runtime_error("Möbius norm backward dimension mismatch");
-  Tensor y(x.rows,x.cols,Init::uninitialized);
-  if(x.rows) norm_kernel<true><<<(x.rows+rows_per_block-1)/rows_per_block,threads>>>(x.rows,x.cols,x.data(),dy.data(),w.data(),eps,y.data());
-  launch_check(); return y;
+Tensor norm_backward(const Tensor& x, const Tensor& dy, const Tensor& w, Real eps) {
+  return apply_norm<true>(x, dy, w, eps);
+}
+Tensor message_norm(const Model& m, const std::string& p, const Edges& e, const Tensor& sum) {
+  return apply_norm<false>(sum, Tensor(), m.t(p+".message_norm.weight"), m.r("norm_eps"),
+                           message_support(m,e));
+}
+Tensor message_norm_backward(const Model& m, const std::string& p, const Edges& e,
+                             const Tensor& sum, const Tensor& dy, Tensor& dcutoff) {
+  return apply_norm<true>(sum, dy, m.t(p+".message_norm.weight"), m.r("norm_eps"),
+                          message_support(m,e,dcutoff.data()));
 }
 Tensor add(const Tensor& a,const Tensor& b) {
   same_shape(a,b); Tensor y(a.rows,a.cols,Init::uninitialized);
