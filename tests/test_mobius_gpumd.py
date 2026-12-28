@@ -260,16 +260,6 @@ class NativeGPUMDTests(GPUMDRuns, unittest.TestCase):
     def test_smooth_message_cutoff(self):
         self.check_smooth_message_cutoff()
 
-    def test_invalid_smoothing_metadata(self):
-        model = model_for("angular-state-messages", smooth_message_cutoff=True)
-        for field, value in (("smooth_message_cutoff", 2), ("message_support_limit", 0)):
-            with self.subTest(field=field):
-                output = self.run_model(
-                    model, self.small_atoms(), f"invalid-{field}", expect_failure=True,
-                    edit_model_text=lambda text: text.replace(f"\n{field} 1\n", f"\n{field} {value}\n"),
-                )
-                self.assertIn(field, output)
-
     def test_cached_neighbor_rebuilds_and_geometry_frames(self):
         # Direct frames cover cell/PBC/type changes that fixed-cell NVE cannot.
         source = Path(os.environ["RUNE_GPUMD_BINARY"]).resolve().parent

@@ -46,6 +46,14 @@ def _read_export(path):
 
 
 class NativeExportTests(unittest.TestCase):
+    def test_smoothing_metadata_is_opt_in(self):
+        ints, reals, _ = export_data(_model())
+        self.assertNotIn("smooth_message_cutoff", ints)
+        self.assertNotIn("message_support_limit", reals)
+        ints, reals, _ = export_data(_model(smooth_message_cutoff=True, message_support_limit=0.5))
+        self.assertEqual(ints["smooth_message_cutoff"], 1)
+        self.assertEqual(reals["message_support_limit"], 0.5)
+
     def test_export_preserves_all_weights_scaler_elements_and_zbl(self):
         flexible = dict(rc_inner=0.0, rc_outer=0.0, flexible=True,
                         parameters=[[0.5, 1.8, .18, 3.2, .51, .94, .28, .40, .03, .20]] * 3)

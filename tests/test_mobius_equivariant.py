@@ -365,6 +365,57 @@ class MobiusEquivariantTests(unittest.TestCase):
     def test_periodic_force_and_full_strain_virial_finite_differences(self):
         _check_periodic_force_and_full_strain_virial_finite_differences(self.device)
 
+    def test_message_support_and_cutoff_derivative(self):
+        model = _model(self.device, smooth_message_cutoff=True, message_support_limit=0.5)
+        block = model.message_blocks[0]
+        hidden = torch.randn(4, model.hidden_dim, device=self.device, dtype=torch.float64)
+        center = torch.tensor([0, 1, 0, 2], device=self.device)
+        neighbor = torch.tensor([1, 2, 3, 0], device=self.device)
+        cutoff = hidden.new_tensor([0.3, 0.9, 0.4, 0.0], requires_grad=True)
+        # Fix the gates to isolate the envelope and its derivative.
+        gates = hidden.new_ones((4, block.message_groups))
+        actual = block._scalar_message(hidden, center, neighbor, gates, cutoff)
+        values = block.value_projection(hidden)
+        aggregate = torch.zeros_like(hidden).index_add(0, center, values[neighbor])
+        normalized = block.message_norm(aggregate)
+        # Only atom 0 has partial support, t = (0.3² + 0.4²) / 0.5 = 0.5.
+        weight = hidden.new_tensor([0.875, 1.0, 0.0, 0.0])
+        torch.testing.assert_close(actual, normalized * weight[:, None])
+        grad, = torch.autograd.grad(actual.sum(), cutoff)
+        expected = normalized[0].sum() * cutoff.new_tensor([0.9, 0.0, 1.2, 0.0])
+        torch.testing.assert_close(grad, expected)
+
+    def test_smooth_cutoff_at_last_neighbor(self):
+        for order in (0, 2):
+            with self.subTest(order=order):
+                base = _model(self.device, state_l_max=order).eval()
+                smooth = _model(self.device, state_l_max=order, smooth_message_cutoff=True).eval()
+                smooth.load_state_dict(base.state_dict())
+                batch = _batch(self.device, empty=True)
+                batch["radial_neighbors"][0, 0] = 1
+                batch["radial_neighbors"][1, 0] = 0
+                positions = batch["positions"]
+                positions[:2] = 0
+                rc = smooth.params["message_cutoff"]
+                positions[1, 0] = rc - 0.03
+                before = base(batch)["forces"][1, 0].abs()
+                after = smooth(batch)["forces"][1, 0].abs()
+                self.assertLess(after.item(), 0.05 * before.item())
+
+                # Check the force where the envelope derivative matters.
+                positions[1, 0] = rc - 0.35
+                shift = torch.zeros_like(positions)
+                shift[1, 0] = 1e-5
+                plus = _energy(smooth, {**batch, "positions": positions + shift})
+                minus = _energy(smooth, {**batch, "positions": positions - shift})
+                force = smooth(batch)["forces"][1, 0]
+                torch.testing.assert_close(force, (minus - plus) / 2e-5, atol=1e-8, rtol=1e-6)
+
+                positions[1, 0] = rc
+                endpoint = smooth(batch)
+                batch["radial_neighbors"].fill_(-1)
+                torch.testing.assert_close(endpoint, smooth(batch), rtol=0, atol=1e-12)
+
     def test_analytical_derivatives_match_complete_geometry_graph(self):
         for order in (1, 2, 4):
             with self.subTest(order=order):
@@ -385,6 +436,7 @@ class MobiusEquivariantTests(unittest.TestCase):
         cases = [
             {},
             {"empty_angular": True},
+            {"smooth_message_cutoff": True, "message_cutoff": 3.0},
             {
                 "l_max": 4, "state_l_max": 4, "l_max_5body": 1,
                 "has_q_112": 1, "has_q_123": 1, "has_q_233": 1, "has_q_134": 1,
@@ -412,6 +464,8 @@ class MobiusEquivariantTests(unittest.TestCase):
     def test_equivariant_configuration_validation(self):
         cases = [
             ({"message_layers": -1}, "message_layers"),
+            ({"smooth_message_cutoff": True, "message_layers": 0}, "message_layers"),
+            ({"smooth_message_cutoff": True, "message_support_limit": 0}, "message_support_limit"),
             ({"angular_channels": 0}, "angular_channels"),
             ({"angular_channels": True}, "angular_channels"),
             ({"state_l_max": -1}, "state_l_max"),

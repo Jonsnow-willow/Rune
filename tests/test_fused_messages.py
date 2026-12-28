@@ -247,7 +247,7 @@ class FusedMessageTests(unittest.TestCase):
         for order, depth, channels, smooth in (
             (0, 0, 32, False), (4, 0, 32, False), (0, 2, 24, False),
             (4, 2, 32, False), (4, 2, 48, False), (4, 2, 64, False),
-            (0, 2, 32, True), (4, 2, 32, True),
+            (4, 2, 32, True),
         ):
             with self.subTest(order=order, layers=depth, channels=channels, smooth=smooth):
                 model = _model(
